@@ -16,6 +16,10 @@ const ROW: f64 = 30.0;
 const STRIP: f64 = 22.0;
 const PAD: f64 = 10.0;
 const HISTORY_LINES: usize = 3000;
+/// Ticks (10 ms each) a resize must pause before shells are told.
+const RESIZE_PAUSE: u64 = 12;
+/// Longest a program may hold back redraws, in ticks.
+const SYNC_LIMIT: u32 = 20;
 const WHITE: (f64, f64, f64) = (1.0, 1.0, 1.0);
 
 fn a(c: (f64, f64, f64), alpha: f64) -> Rgba {
@@ -166,6 +170,8 @@ struct Tab {
     sel: Option<Sel>,
     scroll_acc: f64,
     history_dirty: bool,
+    /// Ticks spent waiting for a program to finish a redraw.
+    sync_wait: u32,
 }
 
 impl Tab {
@@ -213,6 +219,8 @@ pub struct App {
     ticks: u64,
     last_cell: (usize, usize),
     mouse: (f64, f64),
+    /// Tick at which a window resize is passed on to the shells.
+    resize_at: Option<u64>,
     /// Cells of the link under the pointer while Command is held.
     link: Vec<(usize, usize)>,
 }
@@ -246,6 +254,7 @@ impl App {
             ticks: 0,
             last_cell: (0, 0),
             mouse: (0.0, 0.0),
+            resize_at: None,
             link: Vec::new(),
         };
         store::prune_history(&saved.tabs.iter().map(|t| t.id).collect::<Vec<_>>());
@@ -276,6 +285,16 @@ impl App {
         let cols = ((w - 2.0 * PAD) / self.fonts.cw).floor().max(2.0) as usize;
         let rows = ((h - 2.0 * PAD) / self.fonts.ch).floor().max(1.0) as usize;
         (cols, rows)
+    }
+
+    /// Notes a new window size. The shells are told once resizing pauses, so
+    /// they don't redraw on every step of a drag.
+    fn resized(&mut self, width: f64, height: f64) {
+        if (width, height) != self.size {
+            self.size = (width, height);
+            self.resize_at = Some(self.ticks + RESIZE_PAUSE);
+            self.dirty = true;
+        }
     }
 
     fn relayout(&mut self) {
@@ -331,6 +350,7 @@ impl App {
             sel: None,
             scroll_acc: 0.0,
             history_dirty: false,
+            sync_wait: 0,
         };
         if saved.is_some() {
             self.tabs.push(tab);
@@ -420,8 +440,9 @@ impl App {
     /// Reads shell output and does housekeeping. Returns whether to redraw.
     pub fn tick(&mut self, width: f64, height: f64, focused: bool, frame: [f64; 4]) -> (bool, Action) {
         self.ticks += 1;
-        if (width, height) != self.size {
-            self.size = (width, height);
+        self.resized(width, height);
+        if self.resize_at.is_some_and(|at| self.ticks >= at) {
+            self.resize_at = None;
             self.relayout();
         }
         if self.frame != Some(frame) {
@@ -457,8 +478,13 @@ impl App {
             }
             pty.flush();
             if tab.term.dirty {
-                tab.term.dirty = false;
-                self.dirty = true;
+                if tab.term.sync && tab.sync_wait < SYNC_LIMIT {
+                    tab.sync_wait += 1;
+                } else {
+                    tab.term.dirty = false;
+                    tab.sync_wait = 0;
+                    self.dirty = true;
+                }
             }
         }
         for i in closed.into_iter().rev() {
@@ -1081,10 +1107,7 @@ impl App {
     // ---- drawing ----
 
     pub fn draw(&mut self, width: f64, height: f64) {
-        if (width, height) != self.size {
-            self.size = (width, height);
-            self.relayout();
-        }
+        self.resized(width, height);
         self.hits.clear();
         let (w, h) = self.size;
         let th = self.theme();
@@ -1279,12 +1302,14 @@ impl App {
         let (cw, ch) = (self.fonts.cw, self.fonts.ch);
         let snap = |col: usize| ((ox + col as f64 * cw) * 2.0).round() / 2.0;
         let first = t.scrollback.len() - t.view_offset.min(t.scrollback.len());
+        // Mid-resize the grid can be taller than the window: keep the bottom rows in view.
+        let hidden = t.rows.saturating_sub(self.grid_size().1);
         let sel = tab.sel.filter(|s| !s.is_empty()).map(|s| s.ordered());
 
         let mut texts: Vec<(f64, f64, String, Face, Rgba, u16, usize)> = Vec::new();
-        for r in 0..t.rows {
+        for r in hidden..t.rows {
             let Some(row) = t.line(first + r) else { continue };
-            let y = oy + r as f64 * ch;
+            let y = oy + (r - hidden) as f64 * ch;
             let n = row.cells.len().min(t.cols);
 
             let mut c = 0;
@@ -1355,15 +1380,15 @@ impl App {
         }
 
         // Cursor.
-        let cursor = (t.cursor_visible && t.view_offset == 0).then(|| {
+        let cursor = (t.cursor_visible && t.view_offset == 0 && t.cy >= hidden).then(|| {
             let cell = t.screen[t.cy].cells[t.cx.min(t.cols - 1)];
-            (t.cx, t.cy, t.cursor_shape, cell)
+            (t.cx, t.cy - hidden, t.cursor_shape, cell)
         });
         let (rows, offset, history) = (t.rows, t.view_offset, t.scrollback.len());
         let top_line = t.scrolled_off + first;
         for &(line, col) in &self.link {
-            if line >= top_line && line < top_line + rows {
-                let y = oy + (line - top_line) as f64 * ch;
+            if line >= top_line + hidden && line < top_line + rows {
+                let y = oy + (line - top_line - hidden) as f64 * ch;
                 fill(rect(snap(col), y + ch - 2.0, snap(col + 1) - snap(col), 1.0), a(th.accent, 1.0));
             }
         }

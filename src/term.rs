@@ -100,6 +100,8 @@ pub struct Term {
     insert: bool,
     pub app_cursor: bool,
     pub bracketed_paste: bool,
+    /// A program is part-way through redrawing and asked us to hold off.
+    pub sync: bool,
     pub cursor_visible: bool,
     /// 0 off, 1 clicks, 2 clicks and drags, 3 all motion.
     pub mouse_mode: u8,
@@ -157,6 +159,7 @@ impl Term {
             insert: false,
             app_cursor: false,
             bracketed_paste: false,
+            sync: false,
             cursor_visible: true,
             mouse_mode: 0,
             mouse_sgr: false,
@@ -621,6 +624,7 @@ impl Term {
                 1003 => self.mouse_mode = if on { 3 } else { 0 },
                 1006 => self.mouse_sgr = on,
                 2004 => self.bracketed_paste = on,
+                2026 => self.sync = on,
                 _ => {}
             }
         }

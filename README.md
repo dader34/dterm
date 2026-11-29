@@ -19,6 +19,7 @@ Needs Rust and the Xcode command line tools.
 ```sh
 ./bundle.sh        # builds dterm.app in this folder
 cargo run          # or run it straight from the terminal
+./dmg.sh           # packs dterm.app into a disk image
 ```
 
 ## Shortcuts
