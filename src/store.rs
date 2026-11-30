@@ -44,8 +44,16 @@ pub fn dir() -> PathBuf {
     PathBuf::from(home).join("Library/Application Support/dterm")
 }
 
-fn history_path(id: u64) -> PathBuf {
-    dir().join(format!("tab-{id}.history"))
+/// One of a tab's files: its history, reload snapshot or startup command.
+fn tab_file(id: u64, kind: &str) -> PathBuf {
+    dir().join(format!("tab-{id}.{kind}"))
+}
+
+/// Reads and removes a tab's file.
+fn take(id: u64, kind: &str) -> Vec<u8> {
+    let data = fs::read(tab_file(id, kind)).unwrap_or_default();
+    let _ = fs::remove_file(tab_file(id, kind));
+    data
 }
 
 fn write_atomic(path: &PathBuf, data: &[u8]) {
@@ -113,47 +121,33 @@ pub fn save(saved: &Saved) {
 }
 
 pub fn load_history(id: u64) -> Vec<u8> {
-    fs::read(history_path(id)).unwrap_or_default()
+    fs::read(tab_file(id, "history")).unwrap_or_default()
 }
 
 pub fn save_history(id: u64, data: &[u8]) {
     let _ = fs::create_dir_all(dir());
-    write_atomic(&history_path(id), data);
-}
-
-pub fn delete_history(id: u64) {
-    let _ = fs::remove_file(history_path(id));
-}
-
-fn snapshot_path(id: u64) -> PathBuf {
-    dir().join(format!("tab-{id}.reload"))
+    write_atomic(&tab_file(id, "history"), data);
 }
 
 /// Saves a tab's terminal for the copy of dterm that is taking over.
 pub fn save_snapshot(id: u64, data: &[u8]) {
     let _ = fs::create_dir_all(dir());
-    write_atomic(&snapshot_path(id), data);
+    write_atomic(&tab_file(id, "reload"), data);
 }
 
-/// Reads and removes a tab's saved terminal.
 pub fn take_snapshot(id: u64) -> Vec<u8> {
-    let data = fs::read(snapshot_path(id)).unwrap_or_default();
-    let _ = fs::remove_file(snapshot_path(id));
-    data
+    take(id, "reload")
 }
 
 pub fn has_snapshot(id: u64) -> bool {
-    snapshot_path(id).exists()
+    tab_file(id, "reload").exists()
 }
 
 /// Reads and removes the command a restored tab should run once, kept in
 /// `tab-<id>.run`.
 pub fn take_command(id: u64) -> Option<String> {
-    let path = dir().join(format!("tab-{id}.run"));
-    let text = fs::read_to_string(&path).ok()?;
-    let _ = fs::remove_file(&path);
-    let line = text.lines().next()?.trim().to_string();
-    if line.is_empty() { None } else { Some(line) }
+    let text = String::from_utf8(take(id, "run")).ok()?;
+    text.lines().next().map(str::trim).filter(|line| !line.is_empty()).map(str::to_string)
 }
 
 /// Removes history files that belong to no open tab.

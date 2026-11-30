@@ -14,6 +14,10 @@ bar and settings panel are all its own code.
   attaches as an image; files copied in Finder paste as their paths
 - Command-click to open links, including ones wrapped over several rows
 - The title strip shows the tab's folder and how long its program has been running
+- Tabs show a ring while they print in the background and a dot once they
+  finish unwatched; the Dock icon counts them and bounces
+- Find in a tab's history, reopen a closed tab, click the folder to copy it
+- Buttons open the tab's folder in Finder or Visual Studio Code
 - Reloads into a newer build without closing tabs or stopping what runs in them
 
 ## Build
@@ -30,7 +34,8 @@ cargo run          # or run it straight from the terminal
 
 | Keys | Action |
 | --- | --- |
-| ⌘T / ⌘W | New tab / close tab |
+| ⌘T / ⌘W / ⌘⇧T | New tab / close tab / reopen closed tab |
+| ⌘F, then Return / ⇧Return | Find; older / newer match |
 | ⌘1–9, ⌘⇧[ / ⌘⇧] | Switch tabs |
 | ⌘C / ⌘V / ⌘A | Copy / paste / select all |
 | ⌘K | Clear |

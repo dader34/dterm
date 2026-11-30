@@ -20,7 +20,8 @@ use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThr
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy,
     NSApplicationDelegate, NSAutoresizingMaskOptions, NSBackingStoreType, NSBitmapImageFileType, NSColor, NSEvent,
-    NSEventModifierFlags, NSMenu, NSMenuItem, NSScreen, NSView, NSWindow, NSWindowStyleMask,
+    NSEventModifierFlags, NSMenu, NSMenuItem, NSRequestUserAttentionType, NSScreen, NSView, NSWindow,
+    NSWindowStyleMask,
 };
 use objc2_foundation::{
     NSDictionary, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSRunLoop, NSRunLoopCommonModes,
@@ -40,11 +41,17 @@ unsafe extern "C" {
     fn CGSSetWindowBackgroundBlurRadius(connection: i32, window: i32, radius: i32) -> i32;
 }
 
+/// Right-click menu: each title with the Command shortcut it runs.
+const MENU: [(&str, char); 6] =
+    [("Copy", 'c'), ("Paste", 'v'), ("Select all", 'a'), ("Clear", 'k'), ("Find", 'f'), ("Reload dterm", 'R')];
+
 struct ViewState {
     app: RefCell<App>,
     /// Where to write a picture of the window, for testing.
     snapshot: Option<String>,
     ticks: std::cell::Cell<u32>,
+    /// Number on the Dock icon: tabs that finished while unwatched.
+    badge: std::cell::Cell<usize>,
 }
 
 define_class!(
@@ -86,7 +93,17 @@ define_class!(
             let f = window.frame();
             let frame = [f.origin.x, f.origin.y, f.size.width, f.size.height];
             let (redraw, action) = app.tick(size.width, size.height, window.isKeyWindow(), frame);
+            let unseen = app.unseen();
             drop(app);
+            let shown = self.ivars().badge.replace(unseen);
+            if unseen != shown {
+                let app = NSApplication::sharedApplication(MainThreadMarker::from(self));
+                let label = (unseen > 0).then(|| NSString::from_str(&unseen.to_string()));
+                app.dockTile().setBadgeLabel(label.as_deref());
+                if unseen > shown {
+                    app.requestUserAttention(NSRequestUserAttentionType::InformationalRequest);
+                }
+            }
             if redraw {
                 self.setNeedsDisplay(true);
             }
@@ -95,18 +112,18 @@ define_class!(
             let ticks = self.ivars().ticks.get() + 1;
             self.ivars().ticks.set(ticks);
             if ticks == 60 && self.ivars().snapshot.is_some() {
-                let mut app = self.ivars().app.borrow_mut();
                 if let Ok(text) = std::env::var("DTERM_SNAPSHOT_TYPE") {
-                    app.key_down(0xffff, &text.replace("\\r", "\r"), Mods::default());
+                    self.ivars().app.borrow_mut().key_down(0xffff, &text.replace("\\r", "\r"), Mods::default());
                 }
-                for key in std::env::var("DTERM_SNAPSHOT_KEYS").unwrap_or_default().chars() {
-                    app.shortcut(&key.to_string(), Mods::default());
-                }
+                std::env::var("DTERM_SNAPSHOT_KEYS").unwrap_or_default().chars().for_each(|key| self.press(key));
             }
-            if ticks == 150 && std::env::var_os("DTERM_SNAPSHOT_RELOAD").is_some() {
-                let mut app = self.ivars().app.borrow_mut();
-                if !app.reloaded {
-                    app.request_reload();
+            let reloaded = self.ivars().app.borrow().reloaded;
+            if ticks == 150 && !reloaded && std::env::var_os("DTERM_SNAPSHOT_RELOAD").is_some() {
+                self.press('R');
+            }
+            if ticks == 170 {
+                if let Ok(text) = std::env::var("DTERM_SNAPSHOT_THEN") {
+                    self.ivars().app.borrow_mut().key_down(0xffff, &text, Mods::default());
                 }
             }
             if ticks == 200 {
@@ -128,7 +145,8 @@ define_class!(
                     self.setNeedsDisplay(true);
                 }
             }
-            if ticks == 250 {
+            let snapshot_at = std::env::var("DTERM_SNAPSHOT_AT").ok().and_then(|at| at.parse().ok()).unwrap_or(250);
+            if ticks == snapshot_at {
                 if let Some(path) = &self.ivars().snapshot {
                     self.write_snapshot(path);
                 }
@@ -208,32 +226,11 @@ define_class!(
             self.setNeedsDisplay(true);
         }
 
-        #[unsafe(method(menuCopy:))]
-        fn menu_copy(&self, _sender: Option<&AnyObject>) {
-            self.ivars().app.borrow_mut().copy();
-        }
-
-        #[unsafe(method(menuPaste:))]
-        fn menu_paste(&self, _sender: Option<&AnyObject>) {
-            self.ivars().app.borrow_mut().paste();
-            self.setNeedsDisplay(true);
-        }
-
-        #[unsafe(method(menuSelectAll:))]
-        fn menu_select_all(&self, _sender: Option<&AnyObject>) {
-            self.ivars().app.borrow_mut().select_all();
-            self.setNeedsDisplay(true);
-        }
-
-        #[unsafe(method(menuReload:))]
-        fn menu_reload(&self, _sender: Option<&AnyObject>) {
-            self.ivars().app.borrow_mut().request_reload();
-        }
-
-        #[unsafe(method(menuClear:))]
-        fn menu_clear(&self, _sender: Option<&AnyObject>) {
-            self.ivars().app.borrow_mut().clear();
-            self.setNeedsDisplay(true);
+        #[unsafe(method(menuPick:))]
+        fn menu_pick(&self, item: &NSMenuItem) {
+            if let Some((_, key)) = MENU.get(item.tag() as usize) {
+                self.press(*key);
+            }
         }
     }
 );
@@ -252,6 +249,14 @@ impl TermView {
     fn new(mtm: MainThreadMarker, frame: NSRect, state: ViewState) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(state);
         unsafe { msg_send![super(this), initWithFrame: frame] }
+    }
+
+    /// Runs the Command shortcut for `key`; a capital letter adds Shift.
+    fn press(&self, key: char) {
+        let mods = Mods { cmd: true, shift: key.is_uppercase(), ..Mods::default() };
+        let action = self.ivars().app.borrow_mut().shortcut(&key.to_lowercase().to_string(), mods);
+        self.perform(action.unwrap_or(Action::None), None);
+        self.setNeedsDisplay(true);
     }
 
     /// Handles a Command shortcut. Returns false if the key isn't one.
@@ -340,24 +345,18 @@ impl TermView {
         let has_selection = self.ivars().app.borrow().has_selection();
         let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(""));
         menu.setAutoenablesItems(false);
-        let items = [
-            ("Copy", sel!(menuCopy:), has_selection),
-            ("Paste", sel!(menuPaste:), true),
-            ("Select all", sel!(menuSelectAll:), true),
-            ("Clear", sel!(menuClear:), true),
-            ("Reload dterm", sel!(menuReload:), true),
-        ];
-        for (title, action, enabled) in items {
+        for (i, (title, key)) in MENU.iter().enumerate() {
             let item = unsafe {
                 NSMenuItem::initWithTitle_action_keyEquivalent(
                     NSMenuItem::alloc(mtm),
                     &NSString::from_str(title),
-                    Some(action),
+                    Some(sel!(menuPick:)),
                     &NSString::from_str(""),
                 )
             };
             unsafe { item.setTarget(Some(self)) };
-            item.setEnabled(enabled);
+            item.setTag(i as isize);
+            item.setEnabled(*key != 'c' || has_selection);
             menu.addItem(&item);
         }
         NSMenu::popUpContextMenu_withEvent_forView(&menu, event, self);
@@ -474,6 +473,7 @@ fn main() {
         app: RefCell::new(App::new(saved, frame.size.width, frame.size.height)),
         snapshot: std::env::var("DTERM_SNAPSHOT").ok(),
         ticks: std::cell::Cell::new(0),
+        badge: std::cell::Cell::new(0),
     };
     let view = TermView::new(mtm, content, state);
     view.setAutoresizingMask(fill);

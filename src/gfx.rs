@@ -7,9 +7,9 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{AnyThread, MainThreadMarker};
 use objc2_app_kit::{
-    NSBezierPath, NSColor, NSFont, NSFontAttributeName, NSFontManager, NSFontTraitMask, NSFontWeightBold,
+    NSBezierPath, NSBitmapImageRep, NSColor, NSCompositingOperation, NSDeviceRGBColorSpace, NSFont, NSFontAttributeName, NSFontManager, NSFontTraitMask, NSFontWeightBold,
     NSFontWeightRegular, NSForegroundColorAttributeName, NSGradient, NSLayoutManager, NSLigatureAttributeName,
-    NSStringDrawing, NSWindingRule,
+    NSGraphicsContext, NSStringDrawing, NSWindingRule, NSWorkspace,
 };
 use objc2_foundation::{NSDictionary, NSNumber, NSPoint, NSRect, NSSize, NSString};
 
@@ -105,6 +105,52 @@ pub fn line(x1: f64, y1: f64, x2: f64, y2: f64, width: f64, c: Rgba) {
     path.setLineWidth(width);
     color(c).setStroke();
     path.stroke();
+}
+
+/// Folder icon centred on (cx, cy).
+pub fn folder(cx: f64, cy: f64, c: Rgba) {
+    fill(rect(cx - 7.0, cy - 6.0, 6.0, 3.0), c);
+    fill(rect(cx - 7.0, cy - 4.0, 14.0, 10.0), c);
+}
+
+/// The coloured shape from an installed app's icon, without the tile
+/// behind it, redrawn in one colour.
+pub fn app_glyph(bundle_id: &str, c: Rgba) -> Option<Retained<NSBitmapImageRep>> {
+    const SIZE: isize = 64;
+    let workspace = NSWorkspace::sharedWorkspace();
+    let path = workspace.URLForApplicationWithBundleIdentifier(&NSString::from_str(bundle_id))?.path()?;
+    let bitmap = unsafe {
+        NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+            NSBitmapImageRep::alloc(), std::ptr::null_mut(), SIZE, SIZE, 8, 4, true, false, NSDeviceRGBColorSpace, SIZE * 4, 32,
+        )
+    }?;
+    NSGraphicsContext::saveGraphicsState_class();
+    NSGraphicsContext::setCurrentContext(NSGraphicsContext::graphicsContextWithBitmapImageRep(&bitmap).as_deref());
+    workspace.iconForFile(&path).drawInRect(rect(0.0, 0.0, SIZE as f64, SIZE as f64));
+    NSGraphicsContext::restoreGraphicsState_class();
+    let pixels = unsafe { std::slice::from_raw_parts_mut(bitmap.bitmapData(), (SIZE * SIZE * 4) as usize) };
+    for p in pixels.chunks_exact_mut(4) {
+        // Only colourful pixels are kept: the white tile and its shadow drop out.
+        let spread = p[..3].iter().max()? - p[..3].iter().min()?;
+        let alpha = (spread as f64 * 1.6).min(255.0) * c.3;
+        p.copy_from_slice(&[(c.0 * alpha) as u8, (c.1 * alpha) as u8, (c.2 * alpha) as u8, alpha as u8]);
+    }
+    Some(bitmap)
+}
+
+pub fn image(image: &NSBitmapImageRep, r: NSRect) {
+    let whole = rect(0.0, 0.0, 0.0, 0.0);
+    let over = NSCompositingOperation::SourceOver;
+    unsafe { image.drawInRect_fromRect_operation_fraction_respectFlipped_hints(r, whole, over, 1.0, true, None) };
+}
+
+/// Angle-bracket code icon centred on (cx, cy).
+pub fn code(cx: f64, cy: f64, c: Rgba) {
+    for side in [-1.0, 1.0] {
+        line(cx + side * 3.5, cy - 4.5, cx + side * 8.0, cy, 1.4, c);
+        line(cx + side * 8.0, cy, cx + side * 3.5, cy + 4.5, 1.4, c);
+    }
+    line(cx + 1.5, cy - 6.0, cx - 1.5, cy + 6.0, 1.4, c);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]

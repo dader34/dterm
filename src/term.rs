@@ -271,6 +271,42 @@ impl Term {
         }
     }
 
+    /// Scrolls the view by `lines`, towards older output when positive.
+    pub fn scroll_view(&mut self, lines: isize) {
+        self.view_offset = self.view_offset.saturating_add_signed(lines).min(self.scrollback.len());
+        self.dirty = true;
+    }
+
+    /// Finds `needle`, ignoring case, in the nearest line at or before
+    /// `from` (line, column), or after it when `forward`. Returns the line
+    /// and the columns the match starts and ends at.
+    pub fn find(&self, needle: &str, from: (usize, usize), forward: bool) -> Option<(usize, usize, usize)> {
+        let lower = |c: char| c.to_lowercase().next().unwrap_or(c);
+        let needle: Vec<char> = needle.chars().map(lower).collect();
+        let last = self.total_lines() - 1;
+        let lines: Box<dyn Iterator<Item = usize>> =
+            if forward { Box::new(from.0..=last) } else { Box::new((0..=from.0.min(last)).rev()) };
+        for li in lines.filter(|_| !needle.is_empty()) {
+            let row = &self.line(li)?.cells;
+            let text: Vec<(usize, char)> =
+                row.iter().enumerate().filter(|(_, c)| c.flags & WIDE_CONT == 0).map(|(i, c)| (i, lower(c.ch))).collect();
+            let mut hits = text
+                .windows(needle.len())
+                .enumerate()
+                .filter(|(_, w)| w.iter().map(|c| c.1).eq(needle.iter().copied()))
+                .map(|(p, w)| (w[0].0, text.get(p + needle.len()).map_or(row.len(), |c| c.0)));
+            let hit = if forward {
+                hits.find(|h| li > from.0 || h.0 > from.1)
+            } else {
+                hits.filter(|h| li < from.0 || h.0 < from.1).last()
+            };
+            if let Some((start, end)) = hit {
+                return Some((li, start, end));
+            }
+        }
+        None
+    }
+
     pub fn clear_scrollback(&mut self) {
         self.scrolled_off += self.scrollback.len();
         self.scrollback.clear();
@@ -1245,6 +1281,19 @@ mod tests {
         b.feed(&a.snapshot());
         b.feed(b"f");
         assert_eq!((text(&b, 0), text(&b, 1)), ("abcde".into(), "f".into()));
+    }
+
+    #[test]
+    fn find_steps_through_matches() {
+        let mut t = Term::new(12, 2);
+        t.feed("Foo bar\r\n世界 foo FOO".as_bytes());
+        let newest = t.find("foo", (t.total_lines(), 0), false);
+        assert_eq!(newest, Some((1, 9, 12)));
+        assert_eq!(t.find("foo", (1, 9), false), Some((1, 5, 8)));
+        assert_eq!(t.find("foo", (1, 5), false), Some((0, 0, 3)));
+        assert_eq!(t.find("foo", (0, 0), false), None);
+        assert_eq!(t.find("foo", (0, 0), true), Some((1, 5, 8)));
+        assert_eq!(t.find("", (1, 0), false), None);
     }
 
     #[test]

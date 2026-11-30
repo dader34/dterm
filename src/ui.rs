@@ -1,6 +1,7 @@
 //! Everything the window shows and reacts to: tabs, the terminal grid,
 //! selection, the settings panel, and keyboard and mouse handling.
 
+use objc2::rc::Retained;
 use objc2_app_kit::{
     NSBitmapImageFileType, NSBitmapImageRep, NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardTypePNG,
     NSPasteboardTypeString, NSPasteboardTypeTIFF,
@@ -23,16 +24,19 @@ const HISTORY_LINES: usize = 3000;
 const RESIZE_PAUSE: u64 = 12;
 /// Longest a program may hold back redraws, in ticks.
 const SYNC_LIMIT: u32 = 20;
-/// Ticks a new shell must stay silent before its startup command is typed.
-const STARTUP_QUIET: u32 = 50;
-/// Longest to wait for that silence.
-const STARTUP_LIMIT: u32 = 1000;
+/// Ticks without output after which a tab counts as finished printing.
+const QUIET: u32 = 100;
+/// Shortest run of output, in ticks, worth flagging when it ends unwatched.
+const NOTABLE: u32 = 300;
+/// Ticks the folder text reads "Copied" after a click.
+const FLASH: u64 = 100;
 /// Longest a reload waits for programs to finish what they are printing, in ticks.
 const RELOAD_WAIT: u32 = 50;
 /// Longest the new copy may take to pick up the tabs.
 const RELOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// Environment variable listing the shells passed to a new copy of dterm.
 const HANDOFF: &str = "DTERM_HANDOFF";
+const VSCODE: &str = "com.microsoft.VSCode";
 const WHITE: (f64, f64, f64) = (1.0, 1.0, 1.0);
 
 /// A running shell passed on by the copy of dterm this one replaces.
@@ -99,6 +103,39 @@ fn copied_picture(board: &NSPasteboard) -> Option<String> {
     let path = std::env::temp_dir().join(format!("dterm-paste-{stamp}.png"));
     let path = path.to_str()?;
     png.writeToFile_atomically(&NSString::from_str(path), true).then(|| shell_escape(path))
+}
+
+fn set_clipboard(text: &str) {
+    let board = NSPasteboard::generalPasteboard();
+    board.clearContents();
+    unsafe { board.setString_forType(&NSString::from_str(text), NSPasteboardTypeString) };
+}
+
+/// Hands arguments to the macOS `open` command.
+fn open(args: &[&str]) {
+    let _ = std::process::Command::new("/usr/bin/open").args(args).spawn();
+}
+
+/// A path with the home folder written as ~.
+fn tilde(path: &str) -> String {
+    match path.strip_prefix(&home()) {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("~{rest}"),
+        _ => path.to_string(),
+    }
+}
+
+/// Whether a typed character is text rather than a control or function key.
+fn is_text(c: &char) -> bool {
+    !c.is_control() && !('\u{f700}'..='\u{f8ff}').contains(c)
+}
+
+/// Applies a key press to a line of text being typed.
+fn type_into(text: &mut String, code: u16, chars: &str) {
+    if code == 51 {
+        text.pop();
+    } else {
+        text.extend(chars.chars().filter(is_text));
+    }
 }
 
 fn a(c: (f64, f64, f64), alpha: f64) -> Rgba {
@@ -197,6 +234,9 @@ enum Hit {
     TabClose(usize),
     NewTab,
     Gear,
+    Folder,
+    Code,
+    Path,
     Backdrop,
     Panel,
     TabsTop,
@@ -230,6 +270,10 @@ struct Sel {
 }
 
 impl Sel {
+    fn span(anchor: (usize, usize), head: (usize, usize)) -> Sel {
+        Sel { anchor, head, origin: None, by_line: false }
+    }
+
     fn ordered(&self) -> ((usize, usize), (usize, usize)) {
         if self.anchor <= self.head { (self.anchor, self.head) } else { (self.head, self.anchor) }
     }
@@ -256,11 +300,23 @@ struct Tab {
     running_since: Option<u64>,
     /// Command to type once the new shell has shown its prompt.
     startup: Option<String>,
-    /// Ticks since the shell started, and since it last printed anything.
-    startup_wait: (u32, Option<u32>),
+    /// Ticks since the tab last printed; None until it first does.
+    idle: Option<u32>,
+    /// Ticks the current run of output has lasted.
+    burst: u32,
+    /// Finished printing while nobody was looking.
+    unseen: bool,
 }
 
 impl Tab {
+    fn saved(&self) -> SavedTab {
+        SavedTab { id: self.id, name: self.name.clone(), cwd: self.cwd.clone() }
+    }
+
+    fn busy(&self) -> bool {
+        self.idle.is_some_and(|idle| idle < QUIET)
+    }
+
     fn title(&self) -> &str {
         if !self.name.is_empty() {
             &self.name
@@ -311,6 +367,14 @@ pub struct App {
     link: Vec<(usize, usize)>,
     /// The second the timer last showed.
     timer_shown: u64,
+    /// Tick until which the folder text reads "Copied".
+    flash_until: u64,
+    /// Text being searched for while the find field is open.
+    find: Option<String>,
+    /// Closed tabs, most recent last, kept for reopening.
+    closed: Vec<SavedTab>,
+    /// Visual Studio Code's logo in the dark and light shades' ink, if it is installed.
+    code_icon: [Option<Retained<NSBitmapImageRep>>; 2],
     /// Ticks a requested reload has waited so far.
     reload_wait: Option<u32>,
     handoff: Vec<Handoff>,
@@ -355,6 +419,10 @@ impl App {
             resize_at: None,
             link: Vec::new(),
             timer_shown: 0,
+            flash_until: 0,
+            find: None,
+            closed: Vec::new(),
+            code_icon: [&DARK, &LIGHT].map(|th| gfx::app_glyph(VSCODE, a(th.ink, 0.82))),
             reload_wait: None,
             handoff: take_handoff(),
             reloaded: false,
@@ -416,54 +484,45 @@ impl App {
 
     // ---- tabs ----
 
+    /// Opens a tab after the active one: a saved one, or a new one in the
+    /// active tab's folder.
     fn open_tab(&mut self, saved: Option<&SavedTab>) {
         let (cols, rows) = self.grid_size();
         let theme = self.theme();
-        let mut term = Term::new(cols, rows);
-        let mut pty = None;
-        let mut startup = None;
         let (id, name, mut cwd) = match saved {
-            Some(s) => {
-                let passed = self.handoff.iter().find(|h| h.id == s.id);
-                pty = passed.and_then(|h| Pty::adopt(h.fd, h.pid));
-                match (passed, &pty) {
-                    (Some(h), Some(pty)) => {
-                        term = Term::new(h.cols, h.rows);
-                        term.feed(&store::take_snapshot(s.id));
-                        term.out.clear();
-                        if (h.cols, h.rows) != (cols, rows) {
-                            term.resize(cols, rows);
-                            pty.resize(cols, rows);
-                        }
-                    }
-                    _ => {
-                        store::take_snapshot(s.id);
-                        term.feed(&store::load_history(s.id));
-                    }
-                }
-                (s.id, s.name.clone(), s.cwd.clone())
-            }
+            Some(s) => (s.id, s.name.clone(), s.cwd.clone()),
             None => {
-                let id = self.next_id;
                 self.next_id += 1;
-                let cwd = self.tabs.get(self.active).map(|t| t.cwd.clone()).unwrap_or_else(home);
-                (id, String::new(), cwd)
+                (self.next_id - 1, String::new(), self.tabs.get(self.active).map_or_else(home, |t| t.cwd.clone()))
             }
         };
-        term.fg_rgb = theme.fg;
-        term.bg_rgb = theme.bg;
         if !std::path::Path::new(&cwd).is_dir() {
             cwd = home();
         }
-        if pty.is_none() {
-            match Pty::spawn(cols, rows, &cwd) {
-                Ok(new) => {
-                    startup = saved.and_then(|s| store::take_command(s.id));
-                    pty = Some(new);
-                }
-                Err(err) => term.feed(format!("Could not start the shell: {err}\r\n").as_bytes()),
+        let snapshot = store::take_snapshot(id);
+        let passed = self.handoff.iter().find(|h| h.id == id);
+        let mut pty = passed.and_then(|h| Pty::adopt(h.fd, h.pid));
+        let mut startup = None;
+        let mut term = match (passed, &pty) {
+            (Some(h), Some(pty)) => {
+                let mut term = Term::new(h.cols, h.rows);
+                term.feed(&snapshot);
+                term.out.clear();
+                term.resize(cols, rows);
+                pty.resize(cols, rows);
+                term
             }
-        }
+            _ => {
+                let mut term = Term::new(cols, rows);
+                term.feed(&store::load_history(id));
+                match Pty::spawn(cols, rows, &cwd) {
+                    Ok(new) => (pty, startup) = (Some(new), store::take_command(id)),
+                    Err(err) => term.feed(format!("Could not start the shell: {err}\r\n").as_bytes()),
+                }
+                term
+            }
+        };
+        (term.fg_rgb, term.bg_rgb) = (theme.fg, theme.bg);
         let tab = Tab {
             id,
             term,
@@ -477,34 +536,42 @@ impl App {
             sync_wait: 0,
             running_since: None,
             startup,
-            startup_wait: (0, None),
+            idle: None,
+            burst: 0,
+            unseen: false,
         };
-        if saved.is_some() {
-            self.tabs.push(tab);
-        } else {
-            let at = (self.active + 1).min(self.tabs.len());
-            self.tabs.insert(at, tab);
-            self.active = at;
-        }
+        self.active = (self.active + 1).min(self.tabs.len());
+        self.tabs.insert(self.active, tab);
         self.refresh_names();
         self.state_dirty = true;
         self.dirty = true;
     }
 
-    /// Closes a tab. Returns true when it was the last one.
-    fn close_tab(&mut self, i: usize) -> bool {
+    /// Closes a tab, keeping it for reopening. Quits after the last one.
+    fn close_tab(&mut self, i: usize) -> Action {
         if i >= self.tabs.len() {
-            return false;
+            return Action::None;
         }
         let tab = self.tabs.remove(i);
-        store::delete_history(tab.id);
+        store::save_history(tab.id, &tab.term.dump(HISTORY_LINES));
+        self.closed.push(tab.saved());
         self.rename = None;
         if self.active > i || self.active >= self.tabs.len() {
             self.active = self.active.saturating_sub(1);
         }
         self.state_dirty = true;
         self.dirty = true;
-        self.tabs.is_empty()
+        if self.tabs.is_empty() {
+            self.save();
+            return Action::Quit;
+        }
+        Action::None
+    }
+
+    fn reopen_tab(&mut self) {
+        if let Some(tab) = self.closed.pop() {
+            self.open_tab(Some(&tab));
+        }
     }
 
     fn switch_tab(&mut self, i: usize) {
@@ -515,34 +582,44 @@ impl App {
         }
     }
 
+    /// Switches to the next tab, or the previous one, wrapping round.
+    fn cycle_tab(&mut self, back: bool) {
+        let n = self.tabs.len();
+        self.switch_tab((self.active + if back { n - 1 } else { 1 }) % n);
+    }
+
+    fn set_name(&mut self, i: usize, name: &str) {
+        if let Some(tab) = self.tabs.get_mut(i) {
+            tab.name = name.trim().to_string();
+            self.state_dirty = true;
+        }
+    }
+
     fn refresh_names(&mut self) {
-        let home = home();
         for tab in &mut self.tabs {
             let Some(pty) = &tab.pty else { continue };
-            if let Some(cwd) = pty.cwd() {
-                if cwd != tab.cwd {
-                    tab.cwd = cwd;
-                    self.dirty = true;
-                    self.state_dirty = true;
-                }
-            }
-            let since = pty.foreground_started();
-            if since != tab.running_since {
-                tab.running_since = since;
+            if let Some(cwd) = pty.cwd().filter(|cwd| *cwd != tab.cwd) {
+                tab.cwd = cwd;
                 self.dirty = true;
+                self.state_dirty = true;
             }
-            let name = pty.foreground().unwrap_or_else(|| {
-                if tab.cwd == home {
-                    "~".into()
-                } else {
-                    tab.cwd.rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or("/").to_string()
+            let (name, since) = match pty.foreground() {
+                Some((name, since)) => (name, Some(since)),
+                None => {
+                    let folder = tilde(&tab.cwd);
+                    (folder.rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or("/").to_string(), None)
                 }
-            });
-            if name != tab.auto_name {
-                tab.auto_name = name;
+            };
+            if (&name, since) != (&tab.auto_name, tab.running_since) {
+                (tab.auto_name, tab.running_since) = (name, since);
                 self.dirty = true;
             }
         }
+    }
+
+    /// Tabs that finished printing while nobody was looking.
+    pub fn unseen(&self) -> usize {
+        self.tabs.iter().filter(|t| t.unseen).count()
     }
 
     // ---- saving ----
@@ -550,11 +627,7 @@ impl App {
     pub fn save(&mut self) {
         let saved = Saved {
             settings: self.settings.clone(),
-            tabs: self
-                .tabs
-                .iter()
-                .map(|t| SavedTab { id: t.id, name: t.name.clone(), cwd: t.cwd.clone() })
-                .collect(),
+            tabs: self.tabs.iter().map(Tab::saved).collect(),
             active: self.active,
             frame: self.frame,
         };
@@ -637,7 +710,8 @@ impl App {
             for _ in 0..16 {
                 match pty.read(&mut buf) {
                     pty::Read::Data(n) => {
-                        tab.startup_wait.1 = Some(0);
+                        self.dirty |= tab.idle.is_none_or(|idle| idle >= QUIET);
+                        tab.idle = Some(0);
                         tab.term.feed(&buf[..n]);
                         tab.history_dirty = true;
                         self.state_dirty = true;
@@ -649,14 +723,19 @@ impl App {
                     }
                 }
             }
-            if tab.startup.is_some() {
-                let (total, quiet) = &mut tab.startup_wait;
-                *total += 1;
-                let settled = quiet.is_some_and(|q| q >= STARTUP_QUIET);
-                *quiet = quiet.map(|q| q + 1);
-                if settled || *total >= STARTUP_LIMIT {
-                    let command = tab.startup.take().unwrap_or_default();
-                    pty.write(format!("{command}\r").as_bytes());
+            let watched = i == self.active && self.focused;
+            tab.unseen &= !watched;
+            if let Some(idle) = tab.idle.as_mut() {
+                *idle = idle.saturating_add(1);
+                if *idle < QUIET {
+                    tab.burst += 1;
+                } else if *idle == QUIET {
+                    tab.unseen |= !watched && tab.burst >= NOTABLE;
+                    tab.burst = 0;
+                    self.dirty = true;
+                    if let Some(command) = tab.startup.take() {
+                        pty.write(format!("{command}\r").as_bytes());
+                    }
                 }
             }
             if !tab.term.out.is_empty() {
@@ -675,8 +754,7 @@ impl App {
             }
         }
         for i in closed.into_iter().rev() {
-            if self.close_tab(i) {
-                self.save();
+            if self.close_tab(i) == Action::Quit {
                 return (false, Action::Quit);
             }
         }
@@ -688,9 +766,8 @@ impl App {
         if self.ticks % 300 == 0 && self.state_dirty {
             self.save();
         }
-        if self.tabs.get(self.active).is_some_and(|t| t.running_since.is_some()) && now() != self.timer_shown {
-            self.dirty = true;
-        }
+        let timing = self.tabs.get(self.active).is_some_and(|t| t.running_since.is_some());
+        self.dirty |= (timing && now() != self.timer_shown) || self.ticks == self.flash_until;
         if let Some(waited) = self.reload_wait {
             if waited >= RELOAD_WAIT || self.tabs.iter().all(|t| t.term.at_rest()) {
                 self.reload_wait = None;
@@ -701,10 +778,6 @@ impl App {
         (std::mem::take(&mut self.dirty), Action::None)
     }
 
-    /// Asks for a reload at the next moment no program is mid-print.
-    pub fn request_reload(&mut self) {
-        self.reload_wait.get_or_insert(0);
-    }
 
     // ---- clipboard ----
 
@@ -720,28 +793,23 @@ impl App {
         Some(tab.term.text_range(start, (e.0 - off, e.1)))
     }
 
-    pub fn copy(&mut self) {
+    fn copy(&mut self) {
         if let Some(text) = self.selection_text().filter(|t| !t.is_empty()) {
-            let board = NSPasteboard::generalPasteboard();
-            board.clearContents();
-            unsafe { board.setString_forType(&NSString::from_str(&text), NSPasteboardTypeString) };
+            set_clipboard(&text);
         }
     }
 
-    pub fn paste(&mut self) {
+    fn paste(&mut self) {
         let board = NSPasteboard::generalPasteboard();
-        let renaming = self.rename.is_some();
-        let text = if renaming { None } else { copied_files(&board) }
-            .or_else(|| unsafe { board.stringForType(NSPasteboardTypeString) }.map(|s| s.to_string()))
-            .filter(|t| !t.is_empty())
-            .or_else(|| if renaming { None } else { copied_picture(&board) });
+        let plain = || unsafe { board.stringForType(NSPasteboardTypeString) }.map(|s| s.to_string());
+        self.dirty = true;
+        if let Some(field) = self.find.as_mut().or(self.rename.as_mut().map(|(_, name)| name)) {
+            field.extend(plain().unwrap_or_default().chars().filter(is_text));
+            return self.search(None);
+        }
+        let text = copied_files(&board).or_else(plain).filter(|t| !t.is_empty()).or_else(|| copied_picture(&board));
         let Some(text) = text else { return };
         let text = text.replace("\r\n", "\n").replace('\n', "\r");
-        if let Some((_, name)) = self.rename.as_mut() {
-            name.extend(text.chars().filter(|c| !c.is_control()));
-            self.dirty = true;
-            return;
-        }
         let Some(tab) = self.tabs.get_mut(self.active) else { return };
         if tab.term.bracketed_paste {
             let clean = text.replace('\x1b', "");
@@ -750,18 +818,33 @@ impl App {
             tab.send(text.as_bytes());
         }
         tab.term.view_offset = 0;
-        self.dirty = true;
     }
 
-    pub fn select_all(&mut self) {
+    fn select_all(&mut self) {
         let Some(tab) = self.tabs.get_mut(self.active) else { return };
         let t = &tab.term;
-        let end = (t.scrolled_off + t.total_lines() - 1, t.cols);
-        tab.sel = Some(Sel { anchor: (t.scrolled_off, 0), head: end, origin: None, by_line: false });
+        tab.sel = Some(Sel::span((t.scrolled_off, 0), (t.scrolled_off + t.total_lines() - 1, t.cols)));
         self.dirty = true;
     }
 
-    pub fn clear(&mut self) {
+    /// Selects a match for the text in the find field and scrolls to it: the
+    /// newest one, or the next newer (true) or older (false) than the current.
+    fn search(&mut self, newer: Option<bool>) {
+        let (Some(query), Some(tab)) = (&self.find, self.tabs.get_mut(self.active)) else { return };
+        let t = &mut tab.term;
+        let off = t.scrolled_off;
+        let from = match (newer, tab.sel) {
+            (Some(_), Some(sel)) => (sel.ordered().0.0.saturating_sub(off), sel.ordered().0.1),
+            _ => (t.total_lines(), 0),
+        };
+        let found = t.find(query, from, newer == Some(true));
+        tab.sel = found.map(|(line, start, end)| Sel::span((off + line, start), (off + line, end)));
+        if let Some((line, ..)) = found {
+            t.view_offset = (t.scrollback.len() + t.rows / 2).saturating_sub(line).min(t.scrollback.len());
+        }
+    }
+
+    fn clear(&mut self) {
         let Some(tab) = self.tabs.get_mut(self.active) else { return };
         tab.term.clear_scrollback();
         tab.sel = None;
@@ -779,13 +862,11 @@ impl App {
     pub fn shortcut(&mut self, key: &str, mods: Mods) -> Option<Action> {
         let n = self.tabs.len();
         match key {
+            "t" if mods.shift => self.reopen_tab(),
             "t" => self.open_tab(None),
-            "w" => {
-                if self.close_tab(self.active) {
-                    self.save();
-                    return Some(Action::Quit);
-                }
-            }
+            "w" => return Some(self.close_tab(self.active)),
+            "f" => self.find = if self.find.is_some() { None } else { Some(String::new()) },
+            "g" => self.search(Some(mods.shift)),
             "q" => return Some(Action::Quit),
             "m" => return Some(Action::Minimize),
             "h" => return Some(Action::Hide),
@@ -793,13 +874,11 @@ impl App {
             "v" => self.paste(),
             "a" => self.select_all(),
             "k" => self.clear(),
-            "r" if mods.shift => self.request_reload(),
-            "," => {
-                self.settings_open = !self.settings_open;
-                self.dirty = true;
-            }
-            "{" | "[" if mods.shift => self.switch_tab((self.active + n - 1) % n),
-            "}" | "]" if mods.shift => self.switch_tab((self.active + 1) % n),
+            // Reloads at the next moment no program is mid-print.
+            "r" if mods.shift => self.reload_wait = self.reload_wait.or(Some(0)),
+            "," => self.settings_open = !self.settings_open,
+            "{" | "[" if mods.shift => self.cycle_tab(true),
+            "}" | "]" if mods.shift => self.cycle_tab(false),
             "=" | "+" => return Some(self.set_font_size(self.settings.font_size + 1.0)),
             "-" => return Some(self.set_font_size(self.settings.font_size - 1.0)),
             "0" => return Some(self.set_font_size(13.0)),
@@ -807,6 +886,7 @@ impl App {
             "9" => self.switch_tab(n - 1),
             _ => return None,
         }
+        self.dirty = true;
         Some(Action::None)
     }
 
@@ -826,38 +906,37 @@ impl App {
             }
             return Action::None;
         }
+        if self.find.is_some() {
+            match code {
+                53 => self.find = None,
+                36 | 76 => self.search(Some(mods.shift)),
+                _ => {
+                    type_into(self.find.as_mut().unwrap(), code, chars);
+                    self.search(None);
+                }
+            }
+            return Action::None;
+        }
         if let Some((i, mut name)) = self.rename.take() {
             match code {
                 53 => {}
-                36 | 76 => {
-                    if let Some(tab) = self.tabs.get_mut(i) {
-                        tab.name = name.trim().to_string();
-                        self.state_dirty = true;
-                    }
-                }
-                51 => {
-                    name.pop();
-                    self.rename = Some((i, name));
-                }
+                36 | 76 => self.set_name(i, &name),
                 _ => {
-                    name.extend(chars.chars().filter(|c| !c.is_control() && !('\u{f700}'..='\u{f8ff}').contains(c)));
+                    type_into(&mut name, code, chars);
                     self.rename = Some((i, name));
                 }
             }
             return Action::None;
         }
 
-        let n = self.tabs.len();
         if code == 48 && mods.ctrl {
-            self.switch_tab(if mods.shift { (self.active + n - 1) % n } else { (self.active + 1) % n });
+            self.cycle_tab(mods.shift);
             return Action::None;
         }
         let Some(tab) = self.tabs.get_mut(self.active) else { return Action::None };
         if mods.shift && (code == 116 || code == 121) {
-            let page = tab.term.rows.saturating_sub(1);
-            let max = tab.term.scrollback.len();
-            tab.term.view_offset =
-                if code == 116 { (tab.term.view_offset + page).min(max) } else { tab.term.view_offset.saturating_sub(page) };
+            let page = tab.term.rows.saturating_sub(1) as isize;
+            tab.term.scroll_view(if code == 116 { page } else { -page });
             return Action::None;
         }
 
@@ -1077,10 +1156,7 @@ impl App {
                 self.rename = Some((i, name));
                 return Action::None;
             }
-            if let Some(tab) = self.tabs.get_mut(i) {
-                tab.name = name.trim().to_string();
-                self.state_dirty = true;
-            }
+            self.set_name(i, &name);
         }
         let Some(hit) = hit else {
             return self.terminal_down(x, y, clicks, button, mods);
@@ -1101,13 +1177,19 @@ impl App {
                     self.drag = Drag::Tab(i);
                 }
             }
-            Hit::TabClose(i) => {
-                if self.close_tab(i) {
-                    self.save();
-                    return Action::Quit;
+            Hit::TabClose(i) => return self.close_tab(i),
+            Hit::NewTab => self.open_tab(None),
+            Hit::Folder | Hit::Code | Hit::Path => {
+                let Some(cwd) = self.tabs.get(self.active).map(|t| t.cwd.as_str()) else { return Action::None };
+                match hit {
+                    Hit::Folder => open(&[cwd]),
+                    Hit::Code => open(&["-b", VSCODE, cwd]),
+                    _ => {
+                        set_clipboard(cwd);
+                        self.flash_until = self.ticks + FLASH;
+                    }
                 }
             }
-            Hit::NewTab => self.open_tab(None),
             Hit::Gear => self.settings_open = !self.settings_open,
             Hit::Backdrop => self.settings_open = false,
             Hit::Panel => {}
@@ -1146,7 +1228,7 @@ impl App {
         }
         if mods.cmd && button == 0 {
             if let Some((url, _)) = self.url_at(x, y) {
-                let _ = std::process::Command::new("/usr/bin/open").arg(url).spawn();
+                open(&[&url]);
                 return Action::None;
             }
         }
@@ -1171,7 +1253,7 @@ impl App {
             let (s, e) = self.unit_at(pos, by_line);
             Sel { anchor: s, head: e, origin: Some((s, e)), by_line }
         } else {
-            Sel { anchor: pos, head: pos, origin: None, by_line: false }
+            Sel::span(pos, pos)
         };
         self.tabs[self.active].sel = Some(sel);
         self.drag = Drag::Select;
@@ -1215,11 +1297,7 @@ impl App {
             Drag::Select => {
                 let (_, ty, _, th) = self.term_rect();
                 let term = &mut self.tabs[self.active].term;
-                if y < ty {
-                    term.view_offset = (term.view_offset + 1).min(term.scrollback.len());
-                } else if y > ty + th {
-                    term.view_offset = term.view_offset.saturating_sub(1);
-                }
+                term.scroll_view((y < ty) as isize - (y > ty + th) as isize);
                 let pos = self.caret_at(x, y);
                 let Some(mut sel) = self.tabs[self.active].sel else { return Action::None };
                 match sel.origin {
@@ -1302,10 +1380,7 @@ impl App {
                 tab.send(key);
             }
         } else {
-            let t = &mut tab.term;
-            t.view_offset =
-                if up { (t.view_offset + count).min(t.scrollback.len()) } else { t.view_offset.saturating_sub(count) };
-            self.dirty = true;
+            tab.term.scroll_view(lines as isize);
         }
     }
 
@@ -1323,6 +1398,7 @@ impl App {
         gradient(rect(0.0, 0.0, w, h), (0.25, 0.70, 1.0, 0.12), (0.35, 0.90, 0.65, 0.07), false);
 
         self.draw_terminal();
+        self.draw_find();
         if self.settings.tabs_left {
             self.draw_sidebar();
         } else {
@@ -1357,25 +1433,54 @@ impl App {
         }
     }
 
-    fn draw_plus(&mut self, x: f64, y: f64, w: f64, h: f64) {
-        let th = self.theme();
-        if self.hovered(Hit::NewTab) {
+    /// Draws an icon button and makes it clickable.
+    fn draw_button(&mut self, hit: Hit, x: f64, y: f64, w: f64, h: f64) {
+        if self.hovered(hit) || (hit == Hit::Gear && self.settings_open) {
             fill(rect(x, y, w, h), a(WHITE, 0.10));
         }
+        self.hits.push((rect(x, y, w, h), hit));
         let (cx, cy) = ((x + w / 2.0).floor(), (y + h / 2.0).floor());
-        fill(rect(cx - 5.0, cy, 11.0, 1.0), a(th.ink, 0.8));
-        fill(rect(cx, cy - 5.0, 1.0, 11.0), a(th.ink, 0.8));
-        self.hits.push((rect(x, y, w, h), Hit::NewTab));
+        let ink = a(self.theme().ink, 0.82);
+        match hit {
+            Hit::NewTab => {
+                fill(rect(cx - 5.0, cy, 11.0, 1.0), ink);
+                fill(rect(cx, cy - 5.0, 1.0, 11.0), ink);
+            }
+            Hit::Gear => gfx::cog(cx + 0.5, cy + 0.5, 7.5, ink),
+            Hit::Folder => gfx::folder(cx, cy, ink),
+            _ => match &self.code_icon[self.settings.light as usize] {
+                Some(icon) => gfx::image(icon, rect(cx - 11.0, cy - 11.0, 22.0, 22.0)),
+                None => gfx::code(cx, cy, ink),
+            },
+        }
     }
 
-    /// Settings button.
-    fn draw_gear(&mut self, x: f64, y: f64, w: f64, h: f64) {
+    /// Draws a one-line text box with its caret, keeping the end of the text in view.
+    fn draw_field(&mut self, r: NSRect, text: &str, ink: Rgba) {
         let th = self.theme();
-        if self.hovered(Hit::Gear) || self.settings_open {
-            fill(rect(x, y, w, h), a(WHITE, 0.10));
+        let (x, y, w, h) = (r.origin.x, r.origin.y, r.size.width, r.size.height);
+        fill(r, a(th.base, 0.55));
+        outline(r, a(th.accent, 0.9));
+        let mut shown = text.to_string();
+        while self.fonts.width(&shown, Face::Ui) > w - 14.0 && !shown.is_empty() {
+            shown.remove(0);
         }
-        gfx::cog((x + w / 2.0).floor() + 0.5, (y + h / 2.0).floor() + 0.5, 7.5, a(th.ink, 0.85));
-        self.hits.push((rect(x, y, w, h), Hit::Gear));
+        self.fonts.draw(&shown, x + 5.0, y + ((h - 15.0) / 2.0).floor(), Face::Ui, ink);
+        let caret = x + 6.0 + self.fonts.width(&shown, Face::Ui);
+        fill(rect(caret, y + 3.0, 1.0, h - 6.0), a(th.accent, 1.0));
+    }
+
+    fn draw_find(&mut self) {
+        let Some(query) = self.find.clone() else { return };
+        let th = self.theme();
+        let (tx, ty, tw, _) = self.term_rect();
+        let r = rect(tx + tw - 252.0, ty + 6.0, 240.0, 24.0);
+        fill(r, a(th.base, 0.9));
+        let missed = !query.is_empty() && !self.has_selection();
+        self.draw_field(r, &query, if missed { rgb8(th.ansi[1], 1.0) } else { a(th.ink, 1.0) });
+        if query.is_empty() {
+            self.fonts.draw("Find", r.origin.x + 12.0, r.origin.y + 4.0, Face::Ui, a(th.ink, 0.45));
+        }
     }
 
     fn draw_tab(&mut self, i: usize, r: NSRect, left: bool) {
@@ -1401,18 +1506,8 @@ impl App {
 
         let ty = y + ((h - 15.0) / 2.0).floor();
         let text_w = w - 12.0 - 24.0;
-        if let Some((_, name)) = self.rename.as_ref().filter(|(j, _)| *j == i) {
-            let name = name.clone();
-            fill(rect(x + 7.0, y + 5.0, w - 14.0, h - 10.0), a(th.base, 0.55));
-            outline(rect(x + 7.0, y + 5.0, w - 14.0, h - 10.0), a(th.accent, 0.9));
-            let mut shown = name.clone();
-            while self.fonts.width(&shown, Face::Ui) > w - 28.0 && !shown.is_empty() {
-                shown.remove(0);
-            }
-            self.fonts.draw(&shown, x + 12.0, ty, Face::Ui, a(th.ink, 1.0));
-            let caret = x + 12.0 + self.fonts.width(&shown, Face::Ui);
-            fill(rect(caret + 1.0, y + 8.0, 1.0, h - 16.0), a(th.accent, 1.0));
-            return;
+        if let Some((_, name)) = self.rename.clone().filter(|(j, _)| *j == i) {
+            return self.draw_field(rect(x + 7.0, y + 5.0, w - 14.0, h - 10.0), &name, a(th.ink, 1.0));
         }
         let title = self.tabs[i].title().to_string();
         let shown = self.fonts.fit(&title, text_w, Face::Ui);
@@ -1428,19 +1523,24 @@ impl App {
             gfx::line(cx - 3.5, cy - 3.5, cx + 3.5, cy + 3.5, 1.2, c);
             gfx::line(cx - 3.5, cy + 3.5, cx + 3.5, cy - 3.5, 1.2, c);
             self.hits.push((rect(cx - 9.0, y, 20.0, h), Hit::TabClose(i)));
+        } else {
+            // Filled once the tab has finished unwatched, hollow while it prints.
+            let dot = rect(x + w - 19.0, y + (h / 2.0).floor() - 3.0, 7.0, 7.0);
+            if self.tabs[i].unseen {
+                gfx::oval(dot, a(th.accent2, 1.0));
+            } else if self.tabs[i].busy() {
+                gfx::oval_outline(dot, a(th.ink, 0.5));
+            }
         }
     }
 
     /// Draws the active tab's folder and, while a program runs in it, how
     /// long that has been, in a strip `h` tall and at most `max` wide:
-    /// starting at `x`, or ending there. Returns the width used.
+    /// starting at `x`, or ending there. Clicking it copies the folder.
+    /// Returns the width used.
     fn draw_status(&mut self, x: f64, h: f64, max: f64, end_at_x: bool) -> f64 {
         let Some(tab) = self.tabs.get(self.active) else { return 0.0 };
-        let home = home();
-        let mut folder = match tab.cwd.strip_prefix(&home) {
-            Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("~{rest}"),
-            _ => tab.cwd.clone(),
-        };
+        let mut folder = if self.ticks < self.flash_until { "Copied".into() } else { tilde(&tab.cwd) };
         let mut time = String::new();
         if let Some(since) = tab.running_since {
             self.timer_shown = now();
@@ -1463,9 +1563,10 @@ impl App {
         }
         let text = self.fonts.fit(&format!("{folder}{time}"), max - 16.0, face);
         let width = self.fonts.width(&text, face) + 16.0;
-        let left = if end_at_x { x - width + 8.0 } else { x };
-        let ink = a(self.theme().ink, 0.62);
-        self.fonts.draw(&text, left.floor(), ((h - line) / 2.0).floor(), face, ink);
+        let left = if end_at_x { x - width + 8.0 } else { x }.floor();
+        let ink = a(self.theme().ink, if self.hovered(Hit::Path) { 1.0 } else { 0.62 });
+        self.fonts.draw(&text, left, ((h - line) / 2.0).floor(), face, ink);
+        self.hits.push((rect(left, 0.0, width - 16.0, h), Hit::Path));
         width
     }
 
@@ -1479,16 +1580,19 @@ impl App {
         self.hits.push((bar, Hit::Chrome));
         self.draw_window_buttons();
 
-        let timer_w = self.draw_status(w - 36.0, BAR - 1.0, (w / 3.0).min(320.0), true);
+        let buttons = [(Hit::Folder, 96.0), (Hit::Code, 66.0), (Hit::Gear, 36.0)];
+        for (hit, from_right) in buttons {
+            self.draw_button(hit, w - from_right, 0.0, if hit == Hit::Gear { 36.0 } else { 30.0 }, BAR - 1.0);
+        }
+        let status_w = self.draw_status(w - 96.0, BAR - 1.0, (w / 3.0).min(320.0), true);
         let x0 = 78.0;
         let n = self.tabs.len();
-        let avail = w - 36.0 - 32.0 - x0 - timer_w;
+        let avail = w - 96.0 - 32.0 - x0 - status_w;
         let tab_w = (avail / n as f64).clamp(44.0, 190.0).floor();
         for i in 0..n {
             self.draw_tab(i, rect(x0 + i as f64 * tab_w, 0.0, tab_w, BAR - 1.0), false);
         }
-        self.draw_plus(x0 + n as f64 * tab_w, 0.0, 32.0, BAR - 1.0);
-        self.draw_gear(w - 36.0, 0.0, 36.0, BAR - 1.0);
+        self.draw_button(Hit::NewTab, x0 + n as f64 * tab_w, 0.0, 32.0, BAR - 1.0);
     }
 
     fn draw_sidebar(&mut self) {
@@ -1505,8 +1609,10 @@ impl App {
         fill(rect(SIDE - 1.0, 0.0, 1.0, h), a(th.ink, 0.16));
         self.hits.push((side, Hit::Chrome));
         self.draw_window_buttons();
-        self.draw_plus(SIDE - 65.0, 0.0, 32.0, BAR);
-        self.draw_gear(SIDE - 33.0, 0.0, 32.0, BAR);
+        self.draw_button(Hit::NewTab, SIDE - 65.0, 0.0, 32.0, BAR);
+        self.draw_button(Hit::Gear, SIDE - 33.0, 0.0, 32.0, BAR);
+        self.draw_button(Hit::Folder, 4.0, h - BAR, 32.0, BAR);
+        self.draw_button(Hit::Code, 36.0, h - BAR, 32.0, BAR);
         for i in 0..self.tabs.len() {
             self.draw_tab(i, rect(0.0, BAR + 4.0 + i as f64 * ROW, SIDE - 1.0, ROW), true);
         }
@@ -1768,6 +1874,6 @@ impl App {
         outline(r, a(th.ink, 0.4));
         self.hits.push((rect(ctl_x, y, ctl_w, 26.0), Hit::CopySel));
 
-        self.fonts.draw("⌘T new tab    ⌘W close tab    ⌘, settings", label_x, py + ph - 28.0, Face::Ui, a(th.ink, 0.45));
+        self.fonts.draw("⌘T new tab    ⌘F find    ⌘⇧T reopen tab", label_x, py + ph - 28.0, Face::Ui, a(th.ink, 0.45));
     }
 }

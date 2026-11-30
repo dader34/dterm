@@ -148,27 +148,9 @@ impl Pty {
         }
     }
 
-    /// Name of the program in the foreground, if it isn't the shell itself.
-    pub fn foreground(&self) -> Option<String> {
-        unsafe {
-            let group = libc::tcgetpgrp(self.fd);
-            if group <= 0 || group == self.pid {
-                return None;
-            }
-            let mut buf = [0u8; 256];
-            let n = libc::proc_name(group, buf.as_mut_ptr() as *mut c_void, buf.len() as u32);
-            if n <= 0 {
-                return None;
-            }
-            Some(String::from_utf8_lossy(&buf[..n as usize]).into_owned())
-        }
-    }
-}
-
-impl Pty {
-    /// When the program in the foreground started, in seconds since 1970.
-    /// None while the shell itself is in front.
-    pub fn foreground_started(&self) -> Option<u64> {
+    /// Name and start time (seconds since 1970) of the program in the
+    /// foreground, if it isn't the shell itself.
+    pub fn foreground(&self) -> Option<(String, u64)> {
         unsafe {
             let group = libc::tcgetpgrp(self.fd);
             if group <= 0 || group == self.pid {
@@ -176,8 +158,11 @@ impl Pty {
             }
             let mut info: libc::proc_bsdinfo = std::mem::zeroed();
             let size = std::mem::size_of::<libc::proc_bsdinfo>() as c_int;
-            let got = libc::proc_pidinfo(group, libc::PROC_PIDTBSDINFO, 0, &mut info as *mut _ as *mut c_void, size);
-            if got <= 0 { None } else { Some(info.pbi_start_tvsec) }
+            if libc::proc_pidinfo(group, libc::PROC_PIDTBSDINFO, 0, &mut info as *mut _ as *mut c_void, size) <= 0 {
+                return None;
+            }
+            let name = if info.pbi_name[0] != 0 { info.pbi_name.as_ptr() } else { info.pbi_comm.as_ptr() };
+            Some((CStr::from_ptr(name).to_string_lossy().into_owned(), info.pbi_start_tvsec))
         }
     }
 }
