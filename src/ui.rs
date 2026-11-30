@@ -252,6 +252,8 @@ struct Tab {
     history_dirty: bool,
     /// Ticks spent waiting for a program to finish a redraw.
     sync_wait: u32,
+    /// When the program in the foreground started, in seconds since 1970.
+    running_since: Option<u64>,
     /// Command to type once the new shell has shown its prompt.
     startup: Option<String>,
     /// Ticks since the shell started, and since it last printed anything.
@@ -307,11 +309,18 @@ pub struct App {
     resize_at: Option<u64>,
     /// Cells of the link under the pointer while Command is held.
     link: Vec<(usize, usize)>,
+    /// The second the timer last showed.
+    timer_shown: u64,
     /// Ticks a requested reload has waited so far.
     reload_wait: Option<u32>,
     handoff: Vec<Handoff>,
     /// This copy took its tabs over from an older one.
     pub reloaded: bool,
+}
+
+/// Seconds since 1970.
+fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
 fn home() -> String {
@@ -345,6 +354,7 @@ impl App {
             mouse: (0.0, 0.0),
             resize_at: None,
             link: Vec::new(),
+            timer_shown: 0,
             reload_wait: None,
             handoff: take_handoff(),
             reloaded: false,
@@ -465,6 +475,7 @@ impl App {
             scroll_acc: 0.0,
             history_dirty: false,
             sync_wait: 0,
+            running_since: None,
             startup,
             startup_wait: (0, None),
         };
@@ -511,8 +522,14 @@ impl App {
             if let Some(cwd) = pty.cwd() {
                 if cwd != tab.cwd {
                     tab.cwd = cwd;
+                    self.dirty = true;
                     self.state_dirty = true;
                 }
+            }
+            let since = pty.foreground_started();
+            if since != tab.running_since {
+                tab.running_since = since;
+                self.dirty = true;
             }
             let name = pty.foreground().unwrap_or_else(|| {
                 if tab.cwd == home {
@@ -670,6 +687,9 @@ impl App {
         }
         if self.ticks % 300 == 0 && self.state_dirty {
             self.save();
+        }
+        if self.tabs.get(self.active).is_some_and(|t| t.running_since.is_some()) && now() != self.timer_shown {
+            self.dirty = true;
         }
         if let Some(waited) = self.reload_wait {
             if waited >= RELOAD_WAIT || self.tabs.iter().all(|t| t.term.at_rest()) {
@@ -1411,6 +1431,44 @@ impl App {
         }
     }
 
+    /// Draws the active tab's folder and, while a program runs in it, how
+    /// long that has been, in a strip `h` tall and at most `max` wide:
+    /// starting at `x`, or ending there. Returns the width used.
+    fn draw_status(&mut self, x: f64, h: f64, max: f64, end_at_x: bool) -> f64 {
+        let Some(tab) = self.tabs.get(self.active) else { return 0.0 };
+        let home = home();
+        let mut folder = match tab.cwd.strip_prefix(&home) {
+            Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("~{rest}"),
+            _ => tab.cwd.clone(),
+        };
+        let mut time = String::new();
+        if let Some(since) = tab.running_since {
+            self.timer_shown = now();
+            let secs = self.timer_shown.saturating_sub(since);
+            time = match secs {
+                0..60 => format!(" ({secs}s)"),
+                60..3600 => format!(" ({}m {:02}s)", secs / 60, secs % 60),
+                _ => format!(" ({}h {:02}m {:02}s)", secs / 3600, secs / 60 % 60, secs % 60),
+            };
+        }
+        // The terminal font, unless it is set too large for the strip.
+        let (face, line) = if self.fonts.ch <= h { (Face::Regular, self.fonts.ch) } else { (Face::Ui, 15.0) };
+        // A long folder loses its leading parts; the time is always kept.
+        while self.fonts.width(&format!("{folder}{time}"), face) + 16.0 > max {
+            let rest = folder.trim_start_matches('…');
+            match rest.char_indices().skip(1).find(|(_, c)| *c == '/') {
+                Some((cut, _)) => folder = format!("…{}", &rest[cut..]),
+                None => break,
+            }
+        }
+        let text = self.fonts.fit(&format!("{folder}{time}"), max - 16.0, face);
+        let width = self.fonts.width(&text, face) + 16.0;
+        let left = if end_at_x { x - width + 8.0 } else { x };
+        let ink = a(self.theme().ink, 0.62);
+        self.fonts.draw(&text, left.floor(), ((h - line) / 2.0).floor(), face, ink);
+        width
+    }
+
     fn draw_bar(&mut self) {
         let th = self.theme();
         let w = self.size.0;
@@ -1421,9 +1479,10 @@ impl App {
         self.hits.push((bar, Hit::Chrome));
         self.draw_window_buttons();
 
+        let timer_w = self.draw_status(w - 36.0, BAR - 1.0, (w / 3.0).min(320.0), true);
         let x0 = 78.0;
         let n = self.tabs.len();
-        let avail = w - 36.0 - 32.0 - x0;
+        let avail = w - 36.0 - 32.0 - x0 - timer_w;
         let tab_w = (avail / n as f64).clamp(44.0, 190.0).floor();
         for i in 0..n {
             self.draw_tab(i, rect(x0 + i as f64 * tab_w, 0.0, tab_w, BAR - 1.0), false);
@@ -1438,6 +1497,7 @@ impl App {
         let strip = rect(SIDE, 0.0, w - SIDE, STRIP);
         gradient(strip, a(WHITE, 0.14), a(WHITE, 0.0), false);
         self.hits.push((strip, Hit::Chrome));
+        self.draw_status(SIDE + PAD, STRIP, w - SIDE - PAD, false);
         let side = rect(0.0, 0.0, SIDE, h);
         fill(side, a(WHITE, 0.05));
         gradient(rect(0.0, 0.0, SIDE, BAR / 2.0), a(WHITE, 0.20), a(WHITE, 0.04), false);

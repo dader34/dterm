@@ -13,6 +13,7 @@ bar and settings panel are all its own code.
 - Pasting a picture saves it as a PNG and pastes its path, which Claude Code
   attaches as an image; files copied in Finder paste as their paths
 - Command-click to open links, including ones wrapped over several rows
+- The title strip shows the tab's folder and how long its program has been running
 - Reloads into a newer build without closing tabs or stopping what runs in them
 
 ## Build

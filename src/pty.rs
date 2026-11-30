@@ -165,6 +165,23 @@ impl Pty {
     }
 }
 
+impl Pty {
+    /// When the program in the foreground started, in seconds since 1970.
+    /// None while the shell itself is in front.
+    pub fn foreground_started(&self) -> Option<u64> {
+        unsafe {
+            let group = libc::tcgetpgrp(self.fd);
+            if group <= 0 || group == self.pid {
+                return None;
+            }
+            let mut info: libc::proc_bsdinfo = std::mem::zeroed();
+            let size = std::mem::size_of::<libc::proc_bsdinfo>() as c_int;
+            let got = libc::proc_pidinfo(group, libc::PROC_PIDTBSDINFO, 0, &mut info as *mut _ as *mut c_void, size);
+            if got <= 0 { None } else { Some(info.pbi_start_tvsec) }
+        }
+    }
+}
+
 impl Drop for Pty {
     fn drop(&mut self) {
         unsafe {
