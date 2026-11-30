@@ -125,6 +125,37 @@ pub fn delete_history(id: u64) {
     let _ = fs::remove_file(history_path(id));
 }
 
+fn snapshot_path(id: u64) -> PathBuf {
+    dir().join(format!("tab-{id}.reload"))
+}
+
+/// Saves a tab's terminal for the copy of dterm that is taking over.
+pub fn save_snapshot(id: u64, data: &[u8]) {
+    let _ = fs::create_dir_all(dir());
+    write_atomic(&snapshot_path(id), data);
+}
+
+/// Reads and removes a tab's saved terminal.
+pub fn take_snapshot(id: u64) -> Vec<u8> {
+    let data = fs::read(snapshot_path(id)).unwrap_or_default();
+    let _ = fs::remove_file(snapshot_path(id));
+    data
+}
+
+pub fn has_snapshot(id: u64) -> bool {
+    snapshot_path(id).exists()
+}
+
+/// Reads and removes the command a restored tab should run once, kept in
+/// `tab-<id>.run`.
+pub fn take_command(id: u64) -> Option<String> {
+    let path = dir().join(format!("tab-{id}.run"));
+    let text = fs::read_to_string(&path).ok()?;
+    let _ = fs::remove_file(&path);
+    let line = text.lines().next()?.trim().to_string();
+    if line.is_empty() { None } else { Some(line) }
+}
+
 /// Removes history files that belong to no open tab.
 pub fn prune_history(keep: &[u64]) {
     let Ok(entries) = fs::read_dir(dir()) else { return };

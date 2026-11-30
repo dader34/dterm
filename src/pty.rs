@@ -20,6 +20,12 @@ fn winsize(cols: usize, rows: usize) -> libc::winsize {
     libc::winsize { ws_row: rows as u16, ws_col: cols as u16, ws_xpixel: 0, ws_ypixel: 0 }
 }
 
+/// Whether a variable marks a process as running inside a Claude Code session.
+/// Shells must not inherit these when dterm itself was started from one.
+fn from_claude_session(name: &str) -> bool {
+    name.starts_with("CLAUDE_CODE_") || matches!(name, "CLAUDECODE" | "CLAUDE_PID" | "CLAUDE_EFFORT" | "AI_AGENT")
+}
+
 impl Pty {
     /// Starts the user's shell in `cwd`.
     pub fn spawn(cols: usize, rows: usize, cwd: &str) -> io::Result<Pty> {
@@ -32,6 +38,7 @@ impl Pty {
 
         let mut env: Vec<CString> = std::env::vars()
             .filter(|(k, _)| !matches!(k.as_str(), "TERM" | "COLORTERM" | "TERM_PROGRAM"))
+            .filter(|(k, _)| !from_claude_session(k))
             .filter_map(|(k, v)| CString::new(format!("{k}={v}")).ok())
             .collect();
         env.push(CString::new("TERM=xterm-256color")?);
@@ -65,6 +72,25 @@ impl Pty {
             libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
         }
         Ok(Pty { fd, pid, pending: Vec::new() })
+    }
+
+    /// Takes over a shell started by another copy of dterm.
+    pub fn adopt(fd: c_int, pid: libc::pid_t) -> Option<Pty> {
+        if unsafe { libc::isatty(fd) } != 1 {
+            return None;
+        }
+        let pty = Pty { fd, pid, pending: Vec::new() };
+        pty.pass_on(false);
+        Some(pty)
+    }
+
+    pub fn fd(&self) -> c_int {
+        self.fd
+    }
+
+    /// Sets whether a program started by dterm keeps this shell's connection.
+    pub fn pass_on(&self, on: bool) {
+        unsafe { libc::fcntl(self.fd, libc::F_SETFD, if on { 0 } else { libc::FD_CLOEXEC }) };
     }
 
     pub fn read(&mut self, buf: &mut [u8]) -> Read {

@@ -1033,31 +1033,104 @@ impl Term {
         let skip = rows.len().saturating_sub(max_lines);
         let mut out = String::new();
         for row in &rows[skip..] {
-            let end = if row.wrapped {
-                row.cells.len()
-            } else {
-                row.cells.iter().rposition(|c| !c.is_blank()).map_or(0, |i| i + 1)
-            };
-            let mut pen = Cell::BLANK;
-            for cell in &row.cells[..end] {
-                if cell.flags & WIDE_CONT != 0 {
-                    continue;
-                }
-                let style = cell.flags & !(WIDE | WIDE_CONT);
-                if (cell.fg, cell.bg, style) != (pen.fg, pen.bg, pen.flags) {
-                    out.push_str(&sgr_for(cell.fg, cell.bg, style));
-                    pen = Cell { flags: style, ..*cell };
-                }
-                out.push(cell.ch);
-            }
-            if pen != Cell::BLANK {
-                out.push_str("\x1b[0m");
-            }
+            push_row(&mut out, row);
             if !row.wrapped {
                 out.push_str("\r\n");
             }
         }
         out.into_bytes()
+    }
+
+    /// Whether the output read so far ends on a whole character or sequence.
+    pub fn at_rest(&self) -> bool {
+        self.state == State::Ground && self.utf8_need == 0 && !self.sync
+    }
+
+    /// Bytes that rebuild this terminal (history, screen, cursor and modes)
+    /// when fed into a new one of the same size.
+    pub fn snapshot(&self) -> Vec<u8> {
+        let main = self.main_saved.as_ref().unwrap_or(&self.screen);
+        let rows: Vec<&Row> = self.scrollback.iter().chain(main.iter()).collect();
+        let mut out = String::new();
+        for (i, row) in rows.iter().enumerate() {
+            push_row(&mut out, row);
+            if !row.wrapped && i + 1 < rows.len() {
+                out.push_str("\r\n");
+            }
+        }
+        let goto = |out: &mut String, cx: usize, cy: usize| out.push_str(&format!("\x1b[{};{}H", cy + 1, cx + 1));
+        if self.alt_active() {
+            let s = self.saved_main;
+            goto(&mut out, s.cx, s.cy);
+            out.push_str(&sgr_for(s.pen.fg, s.pen.bg, s.pen.flags));
+            out.push_str("\x1b[?1049h");
+            for (y, row) in self.screen.iter().enumerate() {
+                goto(&mut out, 0, y);
+                push_row(&mut out, row);
+            }
+        }
+        goto(&mut out, self.saved.cx, self.saved.cy);
+        out.push_str(&sgr_for(self.saved.pen.fg, self.saved.pen.bg, self.saved.pen.flags));
+        out.push_str("\x1b7");
+        if self.top > 0 || self.bot + 1 < self.rows {
+            out.push_str(&format!("\x1b[{};{}r", self.top + 1, self.bot + 1));
+        }
+        if self.origin {
+            out.push_str("\x1b[?6h");
+        }
+        goto(&mut out, self.cx, if self.origin { self.cy.saturating_sub(self.top) } else { self.cy });
+        // Reprinting the last cell leaves the cursor waiting to wrap again.
+        let last = self.screen[self.cy].cells[self.cx];
+        if self.wrap_pending && last.flags & (WIDE | WIDE_CONT) == 0 {
+            out.push_str(&sgr_for(last.fg, last.bg, last.flags));
+            out.push(last.ch);
+        }
+        out.push_str(&sgr_for(self.pen.fg, self.pen.bg, self.pen.flags));
+        let modes = [
+            (self.app_cursor, "\x1b[?1h"),
+            (!self.autowrap, "\x1b[?7l"),
+            (!self.cursor_visible, "\x1b[?25l"),
+            (self.mouse_mode == 1, "\x1b[?1000h"),
+            (self.mouse_mode == 2, "\x1b[?1002h"),
+            (self.mouse_mode == 3, "\x1b[?1003h"),
+            (self.mouse_sgr, "\x1b[?1006h"),
+            (self.bracketed_paste, "\x1b[?2004h"),
+            (self.insert, "\x1b[4h"),
+            (self.line_drawing[0], "\x1b(0"),
+            (self.line_drawing[1], "\x1b)0"),
+            (self.charset == 1, "\x0e"),
+        ];
+        for (on, code) in modes {
+            if on {
+                out.push_str(code);
+            }
+        }
+        out.push_str(&format!("\x1b[{} q\x1b]0;{}\x07", self.cursor_shape, self.title));
+        out.into_bytes()
+    }
+}
+
+/// Appends the escape codes and text that redraw one row, without a line break.
+fn push_row(out: &mut String, row: &Row) {
+    let end = if row.wrapped {
+        row.cells.len()
+    } else {
+        row.cells.iter().rposition(|c| !c.is_blank()).map_or(0, |i| i + 1)
+    };
+    let mut pen = Cell::BLANK;
+    for cell in &row.cells[..end] {
+        if cell.flags & WIDE_CONT != 0 {
+            continue;
+        }
+        let style = cell.flags & !(WIDE | WIDE_CONT);
+        if (cell.fg, cell.bg, style) != (pen.fg, pen.bg, pen.flags) {
+            out.push_str(&sgr_for(cell.fg, cell.bg, style));
+            pen = Cell { flags: style, ..*cell };
+        }
+        out.push(cell.ch);
+    }
+    if pen != Cell::BLANK {
+        out.push_str("\x1b[0m");
     }
 }
 
@@ -1137,6 +1210,41 @@ mod tests {
         let all = |t: &Term| t.text_range((0, 0), (t.total_lines() - 1, t.cols));
         assert_eq!(all(&a).trim_end(), all(&b).trim_end());
         assert_eq!(b.scrollback[0].cells[0].fg, Color::Idx(1));
+    }
+
+    #[test]
+    fn snapshot_rebuilds_screen_cursor_and_modes() {
+        let mut a = Term::new(10, 4);
+        a.feed("one\r\ntwo\r\nthree\r\nfour\r\nfive\x1b[?2004h\x1b[?1h\x1b[2;3H\x1b[32m".as_bytes());
+        let mut b = Term::new(10, 4);
+        b.feed(&a.snapshot());
+        assert_eq!(b.scrollback.len(), a.scrollback.len());
+        for y in 0..4 {
+            assert_eq!(text(&a, y), text(&b, y));
+        }
+        assert_eq!((b.cx, b.cy), (a.cx, a.cy));
+        assert!(b.bracketed_paste && b.app_cursor && b.at_rest());
+        assert!(b.pen == a.pen);
+
+        a.feed(b"\x1b[?1049h\x1b[3;1Hfull\x1b[1;4r\x1b[2;2H");
+        let mut c = Term::new(10, 4);
+        c.feed(&a.snapshot());
+        assert!(c.alt_active());
+        assert_eq!(text(&c, 2), "full");
+        assert_eq!((c.cx, c.cy), (1, 1));
+        c.feed(b"\x1b[?1049l");
+        assert_eq!(text(&c, 3), "five");
+        assert_eq!((c.cx, c.cy), (2, 1));
+    }
+
+    #[test]
+    fn snapshot_keeps_a_waiting_wrap() {
+        let mut a = Term::new(5, 3);
+        a.feed(b"abcde");
+        let mut b = Term::new(5, 3);
+        b.feed(&a.snapshot());
+        b.feed(b"f");
+        assert_eq!((text(&b, 0), text(&b, 1)), ("abcde".into(), "f".into()));
     }
 
     #[test]

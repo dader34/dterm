@@ -10,7 +10,10 @@ bar and settings panel are all its own code.
 - Tabs on the top or the left; drag to reorder, double-click to rename
 - Tabs, their folders and recent output are restored after a restart
 - Mouse and keyboard copy and paste, optional copy on select
+- Pasting a picture saves it as a PNG and pastes its path, which Claude Code
+  attaches as an image; files copied in Finder paste as their paths
 - Command-click to open links, including ones wrapped over several rows
+- Reloads into a newer build without closing tabs or stopping what runs in them
 
 ## Build
 
@@ -30,8 +33,18 @@ cargo run          # or run it straight from the terminal
 | ⌘1–9, ⌘⇧[ / ⌘⇧] | Switch tabs |
 | ⌘C / ⌘V / ⌘A | Copy / paste / select all |
 | ⌘K | Clear |
+| ⌘⇧R | Reload dterm |
 | ⌘+ / ⌘- / ⌘0 | Text size |
 | ⌘, | Settings |
+
+## Updating
+
+Replace the app with the new build, then press ⌘⇧R (or right-click, Reload
+dterm). The new build takes over every tab with its shell and programs still
+running. If it fails to start, the old one carries on.
+
+A restored tab runs the one line in `tab-<id>.run`, if that file exists in the
+settings folder, once its shell is ready, then deletes the file.
 
 Settings and saved tabs live in `~/Library/Application Support/dterm`.
 

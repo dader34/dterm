@@ -103,6 +103,12 @@ define_class!(
                     app.shortcut(&key.to_string(), Mods::default());
                 }
             }
+            if ticks == 150 && std::env::var_os("DTERM_SNAPSHOT_RELOAD").is_some() {
+                let mut app = self.ivars().app.borrow_mut();
+                if !app.reloaded {
+                    app.request_reload();
+                }
+            }
             if ticks == 200 {
                 if let Ok(at) = std::env::var("DTERM_SNAPSHOT_HOVER") {
                     let p: Vec<f64> = at.split(',').filter_map(|v| v.parse().ok()).collect();
@@ -219,6 +225,11 @@ define_class!(
             self.setNeedsDisplay(true);
         }
 
+        #[unsafe(method(menuReload:))]
+        fn menu_reload(&self, _sender: Option<&AnyObject>) {
+            self.ivars().app.borrow_mut().request_reload();
+        }
+
         #[unsafe(method(menuClear:))]
         fn menu_clear(&self, _sender: Option<&AnyObject>) {
             self.ivars().app.borrow_mut().clear();
@@ -301,6 +312,12 @@ impl TermView {
             Action::Zoom => window.zoom(None),
             Action::Hide => NSApplication::sharedApplication(mtm).hide(None),
             Action::Apply => self.apply_settings(),
+            Action::Reload => {
+                // Leave at once: the new copy owns the shells now.
+                if self.ivars().app.borrow_mut().hand_over() {
+                    std::process::exit(0);
+                }
+            }
             Action::Menu => {
                 if let Some(event) = event {
                     self.show_menu(mtm, event);
@@ -328,6 +345,7 @@ impl TermView {
             ("Paste", sel!(menuPaste:), true),
             ("Select all", sel!(menuSelectAll:), true),
             ("Clear", sel!(menuClear:), true),
+            ("Reload dterm", sel!(menuReload:), true),
         ];
         for (title, action, enabled) in items {
             let item = unsafe {

@@ -1,8 +1,11 @@
 //! Everything the window shows and reacts to: tabs, the terminal grid,
 //! selection, the settings panel, and keyboard and mouse handling.
 
-use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
-use objc2_foundation::{NSRect, NSString};
+use objc2_app_kit::{
+    NSBitmapImageFileType, NSBitmapImageRep, NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardTypePNG,
+    NSPasteboardTypeString, NSPasteboardTypeTIFF,
+};
+use objc2_foundation::{NSDictionary, NSRect, NSString, NSURL};
 
 use crate::gfx::{self, contains, fill, gradient, outline, rect, Face, Fonts, Rgba};
 use crate::pty::{self, Pty};
@@ -20,7 +23,83 @@ const HISTORY_LINES: usize = 3000;
 const RESIZE_PAUSE: u64 = 12;
 /// Longest a program may hold back redraws, in ticks.
 const SYNC_LIMIT: u32 = 20;
+/// Ticks a new shell must stay silent before its startup command is typed.
+const STARTUP_QUIET: u32 = 50;
+/// Longest to wait for that silence.
+const STARTUP_LIMIT: u32 = 1000;
+/// Longest a reload waits for programs to finish what they are printing, in ticks.
+const RELOAD_WAIT: u32 = 50;
+/// Longest the new copy may take to pick up the tabs.
+const RELOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// Environment variable listing the shells passed to a new copy of dterm.
+const HANDOFF: &str = "DTERM_HANDOFF";
 const WHITE: (f64, f64, f64) = (1.0, 1.0, 1.0);
+
+/// A running shell passed on by the copy of dterm this one replaces.
+struct Handoff {
+    id: u64,
+    fd: i32,
+    pid: i32,
+    cols: usize,
+    rows: usize,
+}
+
+/// Reads the list of passed-on shells and clears it so shells don't inherit it.
+fn take_handoff() -> Vec<Handoff> {
+    let list = std::env::var(HANDOFF).unwrap_or_default();
+    // Called once at startup, before any other thread reads the environment.
+    unsafe { std::env::remove_var(HANDOFF) };
+    list.split(',')
+        .filter_map(|entry| {
+            let mut n = entry.split(':');
+            Some(Handoff {
+                id: n.next()?.parse().ok()?,
+                fd: n.next()?.parse().ok()?,
+                pid: n.next()?.parse().ok()?,
+                cols: n.next()?.parse().ok()?,
+                rows: n.next()?.parse().ok()?,
+            })
+        })
+        .collect()
+}
+
+/// Escapes a path the way a shell expects it typed.
+fn shell_escape(path: &str) -> String {
+    let mut out = String::new();
+    for c in path.chars() {
+        if !(c.is_alphanumeric() || "/._-+,:@%=".contains(c)) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Paths of the files on the clipboard, as copied in Finder.
+fn copied_files(board: &NSPasteboard) -> Option<String> {
+    let mut paths = Vec::new();
+    for item in board.pasteboardItems()?.iter() {
+        let url = unsafe { item.stringForType(NSPasteboardTypeFileURL) };
+        if let Some(path) = url.and_then(|u| NSURL::URLWithString(&u)).and_then(|u| u.path()) {
+            paths.push(shell_escape(&path.to_string()));
+        }
+    }
+    if paths.is_empty() { None } else { Some(paths.join(" ")) }
+}
+
+/// Saves a picture on the clipboard as a PNG file and returns its path, so
+/// programs that take pictures by path (such as Claude) can attach it.
+fn copied_picture(board: &NSPasteboard) -> Option<String> {
+    let png = unsafe { board.dataForType(NSPasteboardTypePNG) }.or_else(|| {
+        let tiff = unsafe { board.dataForType(NSPasteboardTypeTIFF) }?;
+        let image = NSBitmapImageRep::imageRepWithData(&tiff)?;
+        unsafe { image.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new()) }
+    })?;
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_millis();
+    let path = std::env::temp_dir().join(format!("dterm-paste-{stamp}.png"));
+    let path = path.to_str()?;
+    png.writeToFile_atomically(&NSString::from_str(path), true).then(|| shell_escape(path))
+}
 
 fn a(c: (f64, f64, f64), alpha: f64) -> Rgba {
     (c.0, c.1, c.2, alpha)
@@ -105,6 +184,7 @@ pub enum Action {
     Hide,
     Menu,
     Apply,
+    Reload,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -172,6 +252,10 @@ struct Tab {
     history_dirty: bool,
     /// Ticks spent waiting for a program to finish a redraw.
     sync_wait: u32,
+    /// Command to type once the new shell has shown its prompt.
+    startup: Option<String>,
+    /// Ticks since the shell started, and since it last printed anything.
+    startup_wait: (u32, Option<u32>),
 }
 
 impl Tab {
@@ -223,6 +307,11 @@ pub struct App {
     resize_at: Option<u64>,
     /// Cells of the link under the pointer while Command is held.
     link: Vec<(usize, usize)>,
+    /// Ticks a requested reload has waited so far.
+    reload_wait: Option<u32>,
+    handoff: Vec<Handoff>,
+    /// This copy took its tabs over from an older one.
+    pub reloaded: bool,
 }
 
 fn home() -> String {
@@ -256,11 +345,16 @@ impl App {
             mouse: (0.0, 0.0),
             resize_at: None,
             link: Vec::new(),
+            reload_wait: None,
+            handoff: take_handoff(),
+            reloaded: false,
         };
+        app.reloaded = !app.handoff.is_empty();
         store::prune_history(&saved.tabs.iter().map(|t| t.id).collect::<Vec<_>>());
         for tab in &saved.tabs {
             app.open_tab(Some(tab));
         }
+        app.handoff.clear();
         if app.tabs.is_empty() {
             app.open_tab(None);
         }
@@ -316,11 +410,27 @@ impl App {
         let (cols, rows) = self.grid_size();
         let theme = self.theme();
         let mut term = Term::new(cols, rows);
-        term.fg_rgb = theme.fg;
-        term.bg_rgb = theme.bg;
+        let mut pty = None;
+        let mut startup = None;
         let (id, name, mut cwd) = match saved {
             Some(s) => {
-                term.feed(&store::load_history(s.id));
+                let passed = self.handoff.iter().find(|h| h.id == s.id);
+                pty = passed.and_then(|h| Pty::adopt(h.fd, h.pid));
+                match (passed, &pty) {
+                    (Some(h), Some(pty)) => {
+                        term = Term::new(h.cols, h.rows);
+                        term.feed(&store::take_snapshot(s.id));
+                        term.out.clear();
+                        if (h.cols, h.rows) != (cols, rows) {
+                            term.resize(cols, rows);
+                            pty.resize(cols, rows);
+                        }
+                    }
+                    _ => {
+                        store::take_snapshot(s.id);
+                        term.feed(&store::load_history(s.id));
+                    }
+                }
                 (s.id, s.name.clone(), s.cwd.clone())
             }
             None => {
@@ -330,16 +440,20 @@ impl App {
                 (id, String::new(), cwd)
             }
         };
+        term.fg_rgb = theme.fg;
+        term.bg_rgb = theme.bg;
         if !std::path::Path::new(&cwd).is_dir() {
             cwd = home();
         }
-        let pty = match Pty::spawn(cols, rows, &cwd) {
-            Ok(pty) => Some(pty),
-            Err(err) => {
-                term.feed(format!("Could not start the shell: {err}\r\n").as_bytes());
-                None
+        if pty.is_none() {
+            match Pty::spawn(cols, rows, &cwd) {
+                Ok(new) => {
+                    startup = saved.and_then(|s| store::take_command(s.id));
+                    pty = Some(new);
+                }
+                Err(err) => term.feed(format!("Could not start the shell: {err}\r\n").as_bytes()),
             }
-        };
+        }
         let tab = Tab {
             id,
             term,
@@ -351,6 +465,8 @@ impl App {
             scroll_acc: 0.0,
             history_dirty: false,
             sync_wait: 0,
+            startup,
+            startup_wait: (0, None),
         };
         if saved.is_some() {
             self.tabs.push(tab);
@@ -435,6 +551,49 @@ impl App {
         self.state_dirty = false;
     }
 
+    /// Starts the copy of dterm now on disk and passes it every tab with its
+    /// shell still running. Returns true once the new copy has the tabs, after
+    /// which this copy must exit without touching them.
+    pub fn hand_over(&mut self) -> bool {
+        self.reload_wait = None;
+        let Ok(exe) = std::env::current_exe() else { return false };
+        self.save();
+        let mut list = Vec::new();
+        for tab in &mut self.tabs {
+            let Some(pty) = tab.pty.as_mut() else { continue };
+            pty.flush();
+            pty.pass_on(true);
+            store::save_snapshot(tab.id, &tab.term.snapshot());
+            list.push(format!("{}:{}:{}:{}:{}", tab.id, pty.fd(), pty.pid, tab.term.cols, tab.term.rows));
+        }
+        let mut child = std::process::Command::new(exe).env(HANDOFF, list.join(",")).spawn().ok();
+        let start = std::time::Instant::now();
+        let taken = loop {
+            let Some(new) = child.as_mut() else { break false };
+            if !self.tabs.iter().any(|t| store::has_snapshot(t.id)) {
+                break true;
+            }
+            if !matches!(new.try_wait(), Ok(None)) {
+                break false;
+            }
+            if start.elapsed() > RELOAD_TIMEOUT {
+                let _ = new.kill();
+                let _ = new.wait();
+                break false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        if !taken {
+            for tab in &self.tabs {
+                store::take_snapshot(tab.id);
+                if let Some(pty) = &tab.pty {
+                    pty.pass_on(false);
+                }
+            }
+        }
+        taken
+    }
+
     // ---- periodic work ----
 
     /// Reads shell output and does housekeeping. Returns whether to redraw.
@@ -461,6 +620,7 @@ impl App {
             for _ in 0..16 {
                 match pty.read(&mut buf) {
                     pty::Read::Data(n) => {
+                        tab.startup_wait.1 = Some(0);
                         tab.term.feed(&buf[..n]);
                         tab.history_dirty = true;
                         self.state_dirty = true;
@@ -470,6 +630,16 @@ impl App {
                         closed.push(i);
                         break;
                     }
+                }
+            }
+            if tab.startup.is_some() {
+                let (total, quiet) = &mut tab.startup_wait;
+                *total += 1;
+                let settled = quiet.is_some_and(|q| q >= STARTUP_QUIET);
+                *quiet = quiet.map(|q| q + 1);
+                if settled || *total >= STARTUP_LIMIT {
+                    let command = tab.startup.take().unwrap_or_default();
+                    pty.write(format!("{command}\r").as_bytes());
                 }
             }
             if !tab.term.out.is_empty() {
@@ -501,7 +671,19 @@ impl App {
         if self.ticks % 300 == 0 && self.state_dirty {
             self.save();
         }
+        if let Some(waited) = self.reload_wait {
+            if waited >= RELOAD_WAIT || self.tabs.iter().all(|t| t.term.at_rest()) {
+                self.reload_wait = None;
+                return (false, Action::Reload);
+            }
+            self.reload_wait = Some(waited + 1);
+        }
         (std::mem::take(&mut self.dirty), Action::None)
+    }
+
+    /// Asks for a reload at the next moment no program is mid-print.
+    pub fn request_reload(&mut self) {
+        self.reload_wait.get_or_insert(0);
     }
 
     // ---- clipboard ----
@@ -528,11 +710,13 @@ impl App {
 
     pub fn paste(&mut self) {
         let board = NSPasteboard::generalPasteboard();
-        let Some(text) = (unsafe { board.stringForType(NSPasteboardTypeString) }) else { return };
-        let text = text.to_string().replace("\r\n", "\n").replace('\n', "\r");
-        if text.is_empty() {
-            return;
-        }
+        let renaming = self.rename.is_some();
+        let text = if renaming { None } else { copied_files(&board) }
+            .or_else(|| unsafe { board.stringForType(NSPasteboardTypeString) }.map(|s| s.to_string()))
+            .filter(|t| !t.is_empty())
+            .or_else(|| if renaming { None } else { copied_picture(&board) });
+        let Some(text) = text else { return };
+        let text = text.replace("\r\n", "\n").replace('\n', "\r");
         if let Some((_, name)) = self.rename.as_mut() {
             name.extend(text.chars().filter(|c| !c.is_control()));
             self.dirty = true;
@@ -589,6 +773,7 @@ impl App {
             "v" => self.paste(),
             "a" => self.select_all(),
             "k" => self.clear(),
+            "r" if mods.shift => self.request_reload(),
             "," => {
                 self.settings_open = !self.settings_open;
                 self.dirty = true;
