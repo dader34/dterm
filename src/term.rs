@@ -109,6 +109,8 @@ pub struct Term {
     /// 0-2 block, 3-4 underline, 5-6 bar.
     pub cursor_shape: u8,
     pub title: String,
+    /// Folder the running program says it is working in.
+    pub cwd: Option<String>,
     /// Replies waiting to be written back to the shell.
     pub out: Vec<u8>,
     /// How many lines the view is scrolled back from the live screen.
@@ -165,6 +167,7 @@ impl Term {
             mouse_sgr: false,
             cursor_shape: 0,
             title: String::new(),
+            cwd: None,
             out: Vec::new(),
             view_offset: 0,
             dirty: true,
@@ -798,6 +801,7 @@ impl Term {
         let (num, rest) = text.split_once(';').unwrap_or((&text, ""));
         match num {
             "0" | "2" => self.title = rest.chars().filter(|c| !c.is_control()).take(120).collect(),
+            "7" => self.cwd = rest.strip_prefix("file://").and_then(|r| Some(percent_decode(&r[r.find('/')?..]))),
             "10" | "11" if rest == "?" => {
                 let (r, g, b) = if num == "10" { self.fg_rgb } else { self.bg_rgb };
                 let reply = format!("\x1b]{num};rgb:{r:02x}{r:02x}/{g:02x}{g:02x}/{b:02x}{b:02x}\x1b\\");
@@ -1142,6 +1146,9 @@ impl Term {
             }
         }
         out.push_str(&format!("\x1b[{} q\x1b]0;{}\x07", self.cursor_shape, self.title));
+        if let Some(cwd) = &self.cwd {
+            out.push_str(&format!("\x1b]7;file://{}\x07", cwd.replace('%', "%25")));
+        }
         out.into_bytes()
     }
 }
@@ -1168,6 +1175,27 @@ fn push_row(out: &mut String, row: &Row) {
     if pen != Cell::BLANK {
         out.push_str("\x1b[0m");
     }
+}
+
+/// Turns %XX escapes back into the bytes they stand for.
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = bytes.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok());
+        match (bytes[i], hex) {
+            (b'%', Some(byte)) => {
+                out.push(byte);
+                i += 3;
+            }
+            (byte, _) => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn sgr_for(fg: Color, bg: Color, flags: u16) -> String {
@@ -1294,6 +1322,16 @@ mod tests {
         assert_eq!(t.find("foo", (0, 0), false), None);
         assert_eq!(t.find("foo", (0, 0), true), Some((1, 5, 8)));
         assert_eq!(t.find("", (1, 0), false), None);
+    }
+
+    #[test]
+    fn reported_folder_survives_a_snapshot() {
+        let mut a = Term::new(10, 2);
+        a.feed(b"\x1b]7;file://host/tmp/my%20dir\x07");
+        assert_eq!(a.cwd.as_deref(), Some("/tmp/my dir"));
+        let mut b = Term::new(10, 2);
+        b.feed(&a.snapshot());
+        assert_eq!(b.cwd, a.cwd);
     }
 
     #[test]

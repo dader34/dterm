@@ -116,6 +116,31 @@ fn open(args: &[&str]) {
     let _ = std::process::Command::new("/usr/bin/open").args(args).spawn();
 }
 
+/// The full form of a path written in terminal text, if it exists on disk.
+/// Relative paths are read against `cwd`.
+fn existing_path(text: &str, cwd: &str) -> Option<String> {
+    use std::path::Path;
+    let path = if text == "~" {
+        Path::new(&home()).to_path_buf()
+    } else if let Some(rest) = text.strip_prefix("~/") {
+        Path::new(&home()).join(rest)
+    } else if text.contains('/') && text != "/" {
+        Path::new(cwd).join(text)
+    } else {
+        return None;
+    };
+    path.exists().then(|| path.to_str().map(String::from))?
+}
+
+/// Opens a web address in the browser, or shows a file or folder in Finder.
+fn open_link(link: &str) {
+    if link.starts_with('/') && !std::path::Path::new(link).is_dir() {
+        open(&["-R", link]);
+    } else {
+        open(&[link]);
+    }
+}
+
 /// A path with the home folder written as ~.
 fn tilde(path: &str) -> String {
     match path.strip_prefix(&home()) {
@@ -373,7 +398,9 @@ pub struct App {
     find: Option<String>,
     /// Closed tabs, most recent last, kept for reopening.
     closed: Vec<SavedTab>,
-    /// Visual Studio Code's logo in the dark and light shades' ink, if it is installed.
+    /// Where Visual Studio Code is installed, and its logo in the dark and
+    /// light shades' ink.
+    code_app: Option<String>,
     code_icon: [Option<Retained<NSBitmapImageRep>>; 2],
     /// Ticks a requested reload has waited so far.
     reload_wait: Option<u32>,
@@ -422,13 +449,19 @@ impl App {
             flash_until: 0,
             find: None,
             closed: Vec::new(),
-            code_icon: [&DARK, &LIGHT].map(|th| gfx::app_glyph(VSCODE, a(th.ink, 0.82))),
+            code_app: None,
+            code_icon: [None, None],
             reload_wait: None,
             handoff: take_handoff(),
             reloaded: false,
         };
         app.reloaded = !app.handoff.is_empty();
+        app.code_app = gfx::app_path(VSCODE);
+        if let Some(code) = &app.code_app {
+            app.code_icon = [&DARK, &LIGHT].map(|th| gfx::app_glyph(code, a(th.ink, 0.82)));
+        }
         store::prune_history(&saved.tabs.iter().map(|t| t.id).collect::<Vec<_>>());
+        store::forget_reported_folders();
         for tab in &saved.tabs {
             app.open_tab(Some(tab));
         }
@@ -598,12 +631,17 @@ impl App {
     fn refresh_names(&mut self) {
         for tab in &mut self.tabs {
             let Some(pty) = &tab.pty else { continue };
-            if let Some(cwd) = pty.cwd().filter(|cwd| *cwd != tab.cwd) {
+            let front = pty.foreground();
+            // A folder reported by a program lasts until the shell is back in front.
+            if front.is_none() {
+                tab.term.cwd = None;
+            }
+            if let Some(cwd) = tab.term.cwd.clone().or_else(|| pty.cwd()).filter(|cwd| *cwd != tab.cwd) {
                 tab.cwd = cwd;
                 self.dirty = true;
                 self.state_dirty = true;
             }
-            let (name, since) = match pty.foreground() {
+            let (name, since) = match front {
                 Some((name, since)) => (name, Some(since)),
                 None => {
                     let folder = tilde(&tab.cwd);
@@ -1048,9 +1086,9 @@ impl App {
         ((pos.0, s), (pos.0, e))
     }
 
-    /// The web address under a point, with the cells (line, column) it covers.
-    /// Follows addresses that continue onto the next rows.
-    fn url_at(&self, x: f64, y: f64) -> Option<(String, Vec<(usize, usize)>)> {
+    /// The web address or existing file path under a point, with the cells
+    /// (line, column) it covers. Follows links that continue onto the next rows.
+    fn link_at(&self, x: f64, y: f64) -> Option<(String, Vec<(usize, usize)>)> {
         let t = &self.tabs.get(self.active)?.term;
         let (col, row) = self.cell_at(x, y);
         let idx = t.scrollback.len() - t.view_offset.min(t.scrollback.len()) + row;
@@ -1114,6 +1152,44 @@ impl App {
             }
             i = j.max(i + 1);
         }
+
+        // No web address: look for a file or folder path that exists.
+        let cwd = &self.tabs.get(self.active)?.cwd;
+        let at = chars.iter().position(|&(_, li, c)| li == idx && c == col)?;
+        let is_path = |c: char| is_url(c) && !"'()[]=,;:".contains(c);
+        if !is_path(chars[at].0) {
+            return None;
+        }
+        let (mut i, mut j) = (at, at + 1);
+        while i > 0 && is_path(chars[i - 1].0) {
+            i -= 1;
+        }
+        while j < chars.len() && is_path(chars[j].0) {
+            j += 1;
+        }
+        // The part on the pointer's own row, in case unrelated rows were joined.
+        let (mut ri, mut rj) = (at, at + 1);
+        while ri > i && chars[ri - 1].1 == idx {
+            ri -= 1;
+        }
+        while rj < j && chars[rj].1 == idx {
+            rj += 1;
+        }
+        for (i, mut j) in [(i, j), (ri, rj)] {
+            loop {
+                let text: String = chars[i..j].iter().map(|c| c.0).collect();
+                if let Some(path) = existing_path(&text, cwd) {
+                    let cells = chars[i..j].iter().map(|&(_, li, c)| (t.scrolled_off + li, c)).collect();
+                    return Some((path, cells));
+                }
+                // Drop sentence punctuation after the path and try again.
+                if j - 1 > at && ".!?".contains(chars[j - 1].0) {
+                    j -= 1;
+                } else {
+                    break;
+                }
+            }
+        }
         None
     }
 
@@ -1121,7 +1197,7 @@ impl App {
     pub fn update_link(&mut self, mods: Mods) {
         let (x, y) = self.mouse;
         let link = if mods.cmd && !self.settings_open && self.hit(x, y).is_none() {
-            self.url_at(x, y).map(|(_, cells)| cells).unwrap_or_default()
+            self.link_at(x, y).map(|(_, cells)| cells).unwrap_or_default()
         } else {
             Vec::new()
         };
@@ -1183,7 +1259,11 @@ impl App {
                 let Some(cwd) = self.tabs.get(self.active).map(|t| t.cwd.as_str()) else { return Action::None };
                 match hit {
                     Hit::Folder => open(&[cwd]),
-                    Hit::Code => open(&["-b", VSCODE, cwd]),
+                    // Its own launcher opens the folder; `open` only brings the app forward.
+                    Hit::Code => {
+                        let launcher = format!("{}/Contents/Resources/app/bin/code", self.code_app.as_deref().unwrap_or(""));
+                        let _ = std::process::Command::new(launcher).arg(cwd).spawn();
+                    }
                     _ => {
                         set_clipboard(cwd);
                         self.flash_until = self.ticks + FLASH;
@@ -1227,8 +1307,8 @@ impl App {
             return Action::None;
         }
         if mods.cmd && button == 0 {
-            if let Some((url, _)) = self.url_at(x, y) {
-                open(&[&url]);
+            if let Some((link, _)) = self.link_at(x, y) {
+                open_link(&link);
                 return Action::None;
             }
         }

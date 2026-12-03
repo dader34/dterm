@@ -19,8 +19,8 @@ cat > "$app/Info.plist" <<'PLIST'
   <key>CFBundleExecutable</key><string>dterm</string>
   <key>CFBundleIconFile</key><string>dterm</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.1.0</string>
-  <key>CFBundleVersion</key><string>1</string>
+  <key>CFBundleShortVersionString</key><string>0.2.0</string>
+  <key>CFBundleVersion</key><string>2</string>
   <key>LSMinimumSystemVersion</key><string>11.0</string>
   <key>NSHighResolutionCapable</key><true/>
 </dict>

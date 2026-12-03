@@ -113,12 +113,16 @@ pub fn folder(cx: f64, cy: f64, c: Rgba) {
     fill(rect(cx - 7.0, cy - 4.0, 14.0, 10.0), c);
 }
 
-/// The coloured shape from an installed app's icon, without the tile
-/// behind it, redrawn in one colour.
-pub fn app_glyph(bundle_id: &str, c: Rgba) -> Option<Retained<NSBitmapImageRep>> {
+/// Where the app with this bundle identifier is installed.
+pub fn app_path(bundle_id: &str) -> Option<String> {
+    let app = NSWorkspace::sharedWorkspace().URLForApplicationWithBundleIdentifier(&NSString::from_str(bundle_id))?;
+    Some(app.path()?.to_string())
+}
+
+/// The coloured shape from an app's icon, without the tile behind it,
+/// redrawn in one colour.
+pub fn app_glyph(app: &str, c: Rgba) -> Option<Retained<NSBitmapImageRep>> {
     const SIZE: isize = 64;
-    let workspace = NSWorkspace::sharedWorkspace();
-    let path = workspace.URLForApplicationWithBundleIdentifier(&NSString::from_str(bundle_id))?.path()?;
     let bitmap = unsafe {
         NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
             NSBitmapImageRep::alloc(), std::ptr::null_mut(), SIZE, SIZE, 8, 4, true, false, NSDeviceRGBColorSpace, SIZE * 4, 32,
@@ -126,7 +130,8 @@ pub fn app_glyph(bundle_id: &str, c: Rgba) -> Option<Retained<NSBitmapImageRep>>
     }?;
     NSGraphicsContext::saveGraphicsState_class();
     NSGraphicsContext::setCurrentContext(NSGraphicsContext::graphicsContextWithBitmapImageRep(&bitmap).as_deref());
-    workspace.iconForFile(&path).drawInRect(rect(0.0, 0.0, SIZE as f64, SIZE as f64));
+    let icon = NSWorkspace::sharedWorkspace().iconForFile(&NSString::from_str(app));
+    icon.drawInRect(rect(0.0, 0.0, SIZE as f64, SIZE as f64));
     NSGraphicsContext::restoreGraphicsState_class();
     let pixels = unsafe { std::slice::from_raw_parts_mut(bitmap.bitmapData(), (SIZE * SIZE * 4) as usize) };
     for p in pixels.chunks_exact_mut(4) {

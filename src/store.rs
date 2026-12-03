@@ -150,6 +150,17 @@ pub fn take_command(id: u64) -> Option<String> {
     text.lines().next().map(str::trim).filter(|line| !line.is_empty()).map(str::to_string)
 }
 
+/// Forgets the folders programs last reported, so each reports again. A
+/// program that only reports changes keeps its last one in
+/// `/tmp/dterm-cwd-<pid>`.
+pub fn forget_reported_folders() {
+    for entry in fs::read_dir("/tmp").into_iter().flatten().flatten() {
+        if entry.file_name().to_string_lossy().starts_with("dterm-cwd-") {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// Removes history files that belong to no open tab.
 pub fn prune_history(keep: &[u64]) {
     let Ok(entries) = fs::read_dir(dir()) else { return };

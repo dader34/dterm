@@ -13,6 +13,7 @@ bar and settings panel are all its own code.
 - Pasting a picture saves it as a PNG and pastes its path, which Claude Code
   attaches as an image; files copied in Finder paste as their paths
 - Command-click to open links, including ones wrapped over several rows
+- Command-click a file or folder path to show it in Finder
 - The title strip shows the tab's folder and how long its program has been running
 - Tabs show a ring while they print in the background and a dot once they
   finish unwatched; the Dock icon counts them and bounces
@@ -48,6 +49,11 @@ cargo run          # or run it straight from the terminal
 Replace the app with the new build, then press ⌘⇧R (or right-click, Reload
 dterm). The new build takes over every tab with its shell and programs still
 running. If it fails to start, the old one carries on.
+
+A program can report the folder it is working in with the OSC 7 escape; the
+title strip and buttons then follow it instead of the shell's folder. One that
+only reports changes can keep its last folder in `/tmp/dterm-cwd-<pid>`, which
+dterm clears when it starts.
 
 A restored tab runs the one line in `tab-<id>.run`, if that file exists in the
 settings folder, once its shell is ready, then deletes the file.
